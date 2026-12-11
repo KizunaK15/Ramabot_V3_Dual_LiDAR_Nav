@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Backups and logs
+*.bak
+*.bak_*
+*.orig
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ROS 2 / colcon build artifacts
+build/
+install/
+log/
+
+# Dashboard credentials and TLS material (never commit)
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+.env
+*credential*
+*secret*
+*passwd*
+.htpasswd
+# Add the exact dashboard auth file name here if it lives inside the package
+rama_navigation/maps/backup_old/
+rama_navigation/maps/floor3_final/
+rama_navigation/maps/*backup*
+rama_navigation/maps/*before_home_opt*
+rama_navigation/config/*before_home_opt*

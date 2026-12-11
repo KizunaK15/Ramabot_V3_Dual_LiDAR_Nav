@@ -1,0 +1,10 @@
+# Keep Linux-originated files (Python, YAML, shell, launch files) as LF
+* text=auto eol=lf
+
+# Binary files: never touch line endings
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pgm binary
+*.pcd binary
+*.pdf binary

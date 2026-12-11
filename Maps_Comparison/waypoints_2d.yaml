@@ -1,0 +1,37 @@
+map_reference: ramabot_map.yaml
+rooms:
+  Home:
+    label: Homing Position (Base)
+    x: 0.873
+    y: -2.931
+    qz: 0.72132
+    qw: 0.6926
+    calibrated: true
+  R_MST_3_03:
+    label: R MST 3.03
+    x: 12.067
+    y: 1.382
+    qz: 0.68664
+    qw: 0.727
+    calibrated: true
+  R_MST_3_04:
+    label: R MST 3.04
+    x: 15.281
+    y: 1.12
+    qz: 0.69839
+    qw: 0.71572
+    calibrated: true
+  R_MST_3_05:
+    label: R MST 3.05
+    x: 15.379
+    y: -1.318
+    qz: -0.70343
+    qw: 0.71076
+    calibrated: true
+  R_MST_3_06:
+    label: R MST 3.06
+    x: 11.85
+    y: -1.234
+    qz: -0.70942
+    qw: 0.70479
+    calibrated: true

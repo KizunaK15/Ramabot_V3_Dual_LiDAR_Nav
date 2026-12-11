@@ -1,0 +1,37 @@
+map_reference: ramabot_fastlio_3d.pcd
+rooms:
+  Home:
+    label: Homing Position (Base)
+    x: -0.123
+    y: -0.144
+    qz: -0.05274
+    qw: 0.99861
+    calibrated: true
+  R_MST_3_03:
+    label: R MST 3.03
+    x: 5.694
+    y: -10.277
+    qz: -0.00843
+    qw: 0.99996
+    calibrated: true
+  R_MST_3_04:
+    label: R MST 3.04
+    x: 6.098
+    y: -13.237
+    qz: 0.06298
+    qw: 0.99801
+    calibrated: true
+  R_MST_3_05:
+    label: R MST 3.05
+    x: 3.259
+    y: -13.564
+    qz: 0.99993
+    qw: -0.01151
+    calibrated: true
+  R_MST_3_06:
+    label: R MST 3.06
+    x: 3.096
+    y: -10.909
+    qz: 0.99937
+    qw: 0.03549
+    calibrated: true
