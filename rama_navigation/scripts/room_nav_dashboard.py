@@ -936,7 +936,8 @@ CLIENT_HTML = """<!doctype html>
       <h1>RAMABOT V3 — Panel Layanan Ruangan <span class="mode-tag" id="modeBadge">4D LiDAR</span></h1>
       <small>Antarmuka operasional pengantaran · Bukan alat diagnosis medis</small>
     </div>
-    <button class="btn-out" onclick="logout()">Keluar</button>
+    <a href="/benchmark" style="background:#0d9488;color:#fff;padding:8px 14px;border-radius:8px;font-weight:700;font-size:.84rem;text-decoration:none">Benchmark Bab 4</a>
+      <button class="btn-out" onclick="logout()">Keluar</button>
   </header>
 
   <div class="lock-alert" id="lockAlert">Panel Operator sedang dikunci sementara oleh Administrator untuk pengujian/pemeliharaan.</div>
@@ -1281,6 +1282,21 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     self._send("", "text/plain", status=302, headers={"Location": "/login"})
                 else:
                     self._send(ADMIN_HTML, "text/html; charset=utf-8")
+            elif path == "/benchmark":
+                if not session or session["role"] != "admin":
+                    self._send("", "text/plain", status=302, headers={"Location": "/login"})
+                else:
+                    from benchmark_extension import BENCHMARK_HTML
+                    self._send(BENCHMARK_HTML, "text/html; charset=utf-8")
+            elif path == "/api/admin/benchmark/export.csv":
+                if not self._require_role({"admin"}):
+                    return
+                csv_bytes = ros_node.benchmark_recorder.export_csv_bytes()
+                self._send(
+                    csv_bytes,
+                    "text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="ramabot_benchmark_bab4.csv"'},
+                )
             elif path == "/api/client/state":
                 ses = self._require_role({"operator", "admin"})
                 if not ses:
@@ -1445,6 +1461,10 @@ def main():
         node = RoomNavNode(
             initial_mode=args.mode,
             autostart_stack=not args.no_autostart_stack,
+        )
+        from benchmark_extension import register_benchmark_extension
+        node.benchmark_recorder = register_benchmark_extension(
+            node, EXTENSION_GET_HANDLERS, EXTENSION_POST_HANDLERS
         )
         executor = MultiThreadedExecutor(num_threads=2)
         executor.add_node(node)

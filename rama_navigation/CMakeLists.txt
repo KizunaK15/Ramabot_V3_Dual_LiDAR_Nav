@@ -42,6 +42,7 @@ install(
     scripts/scan_body_filter.py
     scripts/mcu_odometry_node.py
     scripts/room_nav_dashboard.py
+  scripts/benchmark_extension.py
     scripts/run_experiment_logger.py
   DESTINATION lib/${PROJECT_NAME}
 )
