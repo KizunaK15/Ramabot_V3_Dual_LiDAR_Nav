@@ -27,3 +27,6 @@ maps/*_backup.pcd
 maps/*_raw.pcd
 maps/*_before_home_opt*
 config/*_before_home_opt*
+
+firmware/*/build/
+
