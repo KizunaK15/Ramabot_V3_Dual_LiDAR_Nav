@@ -19,3 +19,11 @@ log/
 dashboard_auth.json
 *_auth.json
 .DS_Store
+
+# Backup & arsip lokal
+*.bak*
+maps/backup_old/
+maps/*_backup.pcd
+maps/*_raw.pcd
+maps/*_before_home_opt*
+config/*_before_home_opt*

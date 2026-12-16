@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Authenticated dual-role local dashboard for RAMABOT V3 room navigation.
+"""Authenticated dual-role, dual-LiDAR (2D/4D) local dashboard for RAMABOT V3.
 
 This dashboard is an operational interface, not a medical device or safety system.
 """
 import argparse
+import atexit
 import getpass
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import ssl
 import subprocess
@@ -24,17 +26,17 @@ from urllib.parse import urlsplit
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
-from nav2_msgs.action import NavigateToPose
 from std_srvs.srv import Empty
 import tf2_ros
 import yaml
 
 WAYPOINT_DIR = os.path.expanduser("~/ramabot_waypoints")
-WAYPOINT_FILE = os.path.join(WAYPOINT_DIR, "classrooms_waypoints.yaml")
+STATE_FILE = os.path.join(WAYPOINT_DIR, "dashboard_state.json")
 AUTH_FILE = os.path.join(WAYPOINT_DIR, "dashboard_auth.json")
 CERT_DIR = os.path.join(WAYPOINT_DIR, "certs")
 SESSION_COOKIE_NAME = "rama_session"
@@ -43,12 +45,31 @@ MAX_REQUEST_BYTES = 16 * 1024
 ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 PASSWORD_ITERATIONS = 310_000
 
+MODE_CONFIGS = {
+    "4d": {
+        "label": "4D LiDAR (Unitree L1 + 3D ICP)",
+        "short": "4D LiDAR",
+        "map_reference": "ramabot_fastlio_3d.pcd",
+        "waypoint_file": os.path.join(WAYPOINT_DIR, "waypoints_4d.yaml"),
+        "bringup_launch": "robot_bringup_l1_launch.py",
+        "nav2_launch": "nav2_3d_launch.py",
+    },
+    "2d": {
+        "label": "2D LiDAR (RPLidar A2M8 + AMCL)",
+        "short": "2D LiDAR",
+        "map_reference": "ramabot_map.yaml",
+        "waypoint_file": os.path.join(WAYPOINT_DIR, "waypoints_2d.yaml"),
+        "bringup_launch": "robot_bringup_launch.py",
+        "nav2_launch": "nav2_launch.py",
+    },
+}
+
 DEFAULT_ROOMS = {
-    "Home": {"label": "Homing Position (Base)", "x": 0.908, "y": -2.923, "qz": 0.73379, "qw": 0.67938, "calibrated": True},
-    "R_MST_3_03": {"label": "R MST 3.03", "x": 12.180, "y": 1.346, "qz": 0.74064, "qw": 0.67190, "calibrated": True},
-    "R_MST_3_04": {"label": "R MST 3.04", "x": 15.560, "y": 1.360, "qz": 0.70711, "qw": 0.70711, "calibrated": True},
-    "R_MST_3_05": {"label": "R MST 3.05", "x": 15.438, "y": -1.180, "qz": -0.66077, "qw": 0.75059, "calibrated": True},
-    "R_MST_3_06": {"label": "R MST 3.06", "x": 12.373, "y": -1.314, "qz": -0.71808, "qw": 0.69596, "calibrated": True},
+    "Home": {"label": "Homing Position (Base)", "x": 0.0, "y": 0.0, "qz": 0.0, "qw": 1.0, "calibrated": False},
+    "R_MST_3_03": {"label": "R MST 3.03", "x": 0.0, "y": 0.0, "qz": 0.0, "qw": 1.0, "calibrated": False},
+    "R_MST_3_04": {"label": "R MST 3.04", "x": 0.0, "y": 0.0, "qz": 0.0, "qw": 1.0, "calibrated": False},
+    "R_MST_3_05": {"label": "R MST 3.05", "x": 0.0, "y": 0.0, "qz": 0.0, "qw": 1.0, "calibrated": False},
+    "R_MST_3_06": {"label": "R MST 3.06", "x": 0.0, "y": 0.0, "qz": 0.0, "qw": 1.0, "calibrated": False},
 }
 
 EXTENSION_GET_HANDLERS = {}
@@ -223,50 +244,87 @@ class AuthManager:
 
 
 class RoomNavNode(Node):
-    def __init__(self):
+    def __init__(self, initial_mode=None, autostart_stack=True):
         super().__init__("room_nav_dashboard")
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
         self.global_loc_client = self.create_client(Empty, "reinitialize_global_localization")
+        self.cmd_vel_pub = self.create_publisher(Twist, "cmd_vel", 10)
+        self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, "initialpose", 10)
         self.amcl_sub = self.create_subscription(
             PoseWithCovarianceStamped, "amcl_pose", self._amcl_cb, 10
         )
         self.lock = threading.RLock()
-        self.waypoints = self._load_waypoints()
+        self.active_mode = initial_mode if initial_mode in MODE_CONFIGS else self._load_saved_mode()
+        self.waypoints = self._load_waypoints_for_mode(self.active_mode)
         self.active_goal_handle = None
         self.goal_pending = False
         self.amcl_xy_cov = 999.0
         self.localizing_active = False
         self.client_locked = False
+        self.switching_mode = False
+        self._stack_generation = 0
+        self._bringup_proc = None
+        self._nav2_proc = None
         self._health_cache = (0.0, {"ram": "-", "temp": "-", "ips": _detect_local_ipv4s()})
         self.nav_status = {
             "state": "IDLE",
             "target_room": "-",
             "distance_remaining": 0.0,
-            "message": "Robot siap menerima perintah pengantaran.",
+            "message": f"Mode aktif: {MODE_CONFIGS[self.active_mode]['label']}.",
         }
-        self.get_logger().info(f"Dashboard aktif. Waypoint: {WAYPOINT_FILE}")
+        self.get_logger().info(
+            f"Dashboard aktif [mode={self.active_mode}]. Waypoint: {MODE_CONFIGS[self.active_mode]['waypoint_file']}"
+        )
+        if autostart_stack:
+            threading.Thread(
+                target=self._launch_stack_for_mode,
+                args=(self.active_mode, True),
+                daemon=True,
+            ).start()
+
+    @staticmethod
+    def _load_saved_mode():
+        try:
+            if os.path.exists(STATE_FILE):
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                mode = data.get("active_mode")
+                if mode in MODE_CONFIGS:
+                    return mode
+        except Exception:
+            pass
+        return "4d"
+
+    @staticmethod
+    def _save_active_mode(mode):
+        try:
+            _atomic_json_write(STATE_FILE, {"active_mode": mode, "updated_at": time.time()})
+        except Exception:
+            pass
 
     def _amcl_cb(self, msg):
         covariance = msg.pose.covariance
         with self.lock:
             self.amcl_xy_cov = round(float(covariance[0] + covariance[7]), 4)
 
-    def _load_waypoints(self):
+    def _load_waypoints_for_mode(self, mode):
         os.makedirs(WAYPOINT_DIR, exist_ok=True)
-        if os.path.exists(WAYPOINT_FILE):
-            with open(WAYPOINT_FILE, "r", encoding="utf-8") as stream:
+        cfg = MODE_CONFIGS[mode]
+        wp_file = cfg["waypoint_file"]
+        if os.path.exists(wp_file):
+            with open(wp_file, "r", encoding="utf-8") as stream:
                 data = yaml.safe_load(stream) or {}
             rooms = data.get("rooms")
             if not isinstance(rooms, dict):
-                raise ValueError(f"Format waypoint tidak valid: {WAYPOINT_FILE}")
+                raise ValueError(f"Format waypoint tidak valid: {wp_file}")
             rooms = dict(rooms)
             rooms.setdefault("Home", dict(DEFAULT_ROOMS["Home"]))
             self._validate_rooms(rooms)
             return rooms
         rooms = json.loads(json.dumps(DEFAULT_ROOMS))
-        self._save_waypoints_to_disk(rooms)
+        self._save_waypoints_to_disk(rooms, mode=mode)
         return rooms
 
     @staticmethod
@@ -281,26 +339,185 @@ class RoomNavNode(Node):
                 if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in coords):
                     raise ValueError(f"Koordinat waypoint tidak valid: {room_id}")
 
-    def _save_waypoints_to_disk(self, rooms):
+    def _save_waypoints_to_disk(self, rooms, mode=None):
+        target_mode = mode or self.active_mode
+        cfg = MODE_CONFIGS[target_mode]
+        wp_file = cfg["waypoint_file"]
         self._validate_rooms(rooms)
         fd, temp_path = tempfile.mkstemp(prefix=".waypoints-", dir=WAYPOINT_DIR)
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 yaml.safe_dump(
-                    {"map_reference": "ramabot_map.yaml", "rooms": rooms},
+                    {"map_reference": cfg["map_reference"], "rooms": rooms},
                     stream,
                     sort_keys=False,
                 )
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temp_path, WAYPOINT_FILE)
+            os.replace(temp_path, wp_file)
         except Exception:
             try:
                 os.unlink(temp_path)
             except FileNotFoundError:
                 pass
             raise
+
+    @staticmethod
+    def _terminate_proc_group(proc, name, logger):
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            return
+        for sig, wait_sec in ((signal.SIGINT, 6.0), (signal.SIGTERM, 2.5), (signal.SIGKILL, 1.0)):
+            if proc.poll() is not None:
+                break
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                break
+            deadline = time.monotonic() + wait_sec
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.15)
+        logger.info(f"Proses {name} (PID {proc.pid}) dihentikan.")
+
+    def stop_navigation_stack(self):
+        with self.lock:
+            self._stack_generation += 1
+            nav2_proc = self._nav2_proc
+            bringup_proc = self._bringup_proc
+            self._nav2_proc = None
+            self._bringup_proc = None
+        self._publish_zero_vel()
+        self._terminate_proc_group(nav2_proc, "nav2_stack", self.get_logger())
+        self._terminate_proc_group(bringup_proc, "robot_bringup", self.get_logger())
+
+    def switch_navigation_mode(self, new_mode):
+        if new_mode not in MODE_CONFIGS:
+            return False, "Mode LiDAR tidak dikenal (pilih 2d atau 4d)."
+        with self.lock:
+            if self.switching_mode:
+                return False, "Proses pergantian mode sedang berjalan, mohon tunggu."
+            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+                return False, "Hentikan navigasi aktif terlebih dahulu sebelum mengganti mode sensor."
+            self.switching_mode = True
+            self.active_mode = new_mode
+            self.waypoints = self._load_waypoints_for_mode(new_mode)
+            self.amcl_xy_cov = 999.0
+            self._save_active_mode(new_mode)
+            self.nav_status.update({
+                "state": "SWITCHING",
+                "target_room": "-",
+                "distance_remaining": 0.0,
+                "message": f"Mengaktifkan {MODE_CONFIGS[new_mode]['label']}...",
+            })
+        threading.Thread(
+            target=self._launch_stack_for_mode,
+            args=(new_mode, True),
+            daemon=True,
+        ).start()
+        return True, f"Memulai pergantian ke {MODE_CONFIGS[new_mode]['label']}..."
+
+    def _launch_stack_for_mode(self, mode, auto_home_pose=True):
+        cfg = MODE_CONFIGS[mode]
+        try:
+            self.stop_navigation_stack()
+            time.sleep(1.0)  # Jeda agar port serial USB dilepas kernel sepenuhnya
+            with self.lock:
+                self._stack_generation += 1
+                gen = self._stack_generation
+
+            bringup_cmd = ["ros2", "launch", "rama_navigation", cfg["bringup_launch"]]
+            nav2_cmd = ["ros2", "launch", "rama_navigation", cfg["nav2_launch"]]
+
+            self.get_logger().info(f"Menjalankan bringup: {' '.join(bringup_cmd)}")
+            b_proc = subprocess.Popen(bringup_cmd, start_new_session=True)
+            with self.lock:
+                if self._stack_generation != gen:
+                    self._terminate_proc_group(b_proc, "robot_bringup", self.get_logger())
+                    return
+                self._bringup_proc = b_proc
+
+            time.sleep(4.0)
+            with self.lock:
+                if self._stack_generation != gen:
+                    return
+
+            self.get_logger().info(f"Menjalankan Nav2: {' '.join(nav2_cmd)}")
+            n_proc = subprocess.Popen(nav2_cmd, start_new_session=True)
+            with self.lock:
+                if self._stack_generation != gen:
+                    self._terminate_proc_group(n_proc, "nav2_stack", self.get_logger())
+                    return
+                self._nav2_proc = n_proc
+                self.switching_mode = False
+                self.nav_status.update({
+                    "state": "IDLE",
+                    "target_room": "-",
+                    "distance_remaining": 0.0,
+                    "message": f"{cfg['label']} aktif. Menyelaraskan initial pose Home...",
+                })
+
+            if auto_home_pose:
+                self._auto_set_home_pose_worker(gen, mode)
+        except Exception as exc:
+            self.get_logger().error(f"Gagal meluncurkan stack mode {mode}: {exc}")
+            with self.lock:
+                self.switching_mode = False
+                self.nav_status.update({
+                    "state": "ABORTED",
+                    "message": f"Gagal menjalankan {cfg['label']}: {exc}",
+                })
+
+    def publish_home_initial_pose(self):
+        with self.lock:
+            mode = self.active_mode
+            home = dict(self.waypoints.get("Home", {}))
+        if not home.get("calibrated", False):
+            return False, f"Waypoint Home pada mode {mode.upper()} belum dikalibrasi."
+        if self.initialpose_pub.get_subscription_count() == 0:
+            return False, "Node lokalisasi belum siap menerima topik /initialpose."
+
+        msg = PoseWithCovarianceStamped()
+        msg.header.frame_id = "map"
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.pose.position.x = float(home["x"])
+        msg.pose.pose.position.y = float(home["y"])
+        msg.pose.pose.position.z = 0.0
+        msg.pose.pose.orientation.z = float(home["qz"])
+        msg.pose.pose.orientation.w = float(home["qw"])
+        cov = [0.0] * 36
+        cov[0] = 0.04
+        cov[7] = 0.04
+        cov[35] = 0.03
+        msg.pose.covariance = cov
+        self.initialpose_pub.publish(msg)
+        self.get_logger().info(
+            f"Initial pose Home dipublikasikan [{mode.upper()}]: x={home['x']}, y={home['y']}"
+        )
+        return True, f"Initial pose Home diterapkan ({home['x']}, {home['y']}) [{mode.upper()}]."
+
+    def _auto_set_home_pose_worker(self, generation, mode):
+        deadline = time.monotonic() + 25.0
+        while rclpy.ok() and time.monotonic() < deadline:
+            with self.lock:
+                if self._stack_generation != generation or self.active_mode != mode:
+                    return
+            has_sub = self.initialpose_pub.get_subscription_count() > 0
+            has_odom = self.tf_buffer.can_transform("odom", "base_footprint", rclpy.time.Time())
+            if has_sub and has_odom:
+                time.sleep(1.2)
+                ok, msg = self.publish_home_initial_pose()
+                if ok:
+                    time.sleep(0.5)
+                    self.publish_home_initial_pose()
+                    with self.lock:
+                        if self.nav_status["state"] == "IDLE":
+                            self.nav_status["message"] = f"{MODE_CONFIGS[mode]['label']} siap — {msg}"
+                return
+            time.sleep(0.5)
 
     def get_jetson_health(self):
         now = time.monotonic()
@@ -357,6 +574,9 @@ class RoomNavNode(Node):
             }
             return {
                 "user": username,
+                "mode": self.active_mode,
+                "mode_label": MODE_CONFIGS[self.active_mode]["label"],
+                "switching_mode": self.switching_mode,
                 "rooms": rooms,
                 "status": dict(self.nav_status),
                 "client_locked": self.client_locked,
@@ -367,9 +587,15 @@ class RoomNavNode(Node):
             rooms = json.loads(json.dumps(self.waypoints))
             status = dict(self.nav_status)
             locked = self.client_locked
+            mode = self.active_mode
+            switching = self.switching_mode
         return {
             "user": username,
             "hostname": f"{socket.gethostname()}.local",
+            "mode": mode,
+            "mode_label": MODE_CONFIGS[mode]["label"],
+            "available_modes": {k: v["label"] for k, v in MODE_CONFIGS.items()},
+            "switching_mode": switching,
             "pose": self.get_current_pose(),
             "health": self.get_jetson_health(),
             "rooms": rooms,
@@ -401,12 +627,15 @@ class RoomNavNode(Node):
             })
             self._save_waypoints_to_disk(updated)
             self.waypoints = updated
-        self.get_logger().info(f"Waypoint {room_id} dikalibrasi.")
-        return True, f"Waypoint {label} berhasil disimpan ({pose['x']}, {pose['y']})."
+            mode_tag = self.active_mode.upper()
+        self.get_logger().info(f"Waypoint {room_id} dikalibrasi [{mode_tag}].")
+        return True, f"Waypoint {label} ({mode_tag}) disimpan ({pose['x']}, {pose['y']})."
 
     def start_auto_localize(self, go_home=True):
         with self.lock:
-            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.active_mode != "2d":
+                return False, "Reinitialize AMCL hanya tersedia pada Mode 2D LiDAR."
+            if self.switching_mode or self.localizing_active or self.goal_pending or self.active_goal_handle:
                 return False, "Hentikan proses navigasi aktif sebelum lokalisasi."
             if go_home and not self.waypoints.get("Home", {}).get("calibrated", False):
                 return False, "Waypoint Home belum dikalibrasi."
@@ -425,41 +654,71 @@ class RoomNavNode(Node):
         threading.Thread(target=self._monitor_localization, args=(go_home,), daemon=True).start()
         return True, "Permintaan lokalisasi AMCL dikirim. Pastikan robot dalam pengawasan."
 
+    def _publish_zero_vel(self):
+        stop_msg = Twist()
+        for _ in range(4):
+            self.cmd_vel_pub.publish(stop_msg)
+            time.sleep(0.05)
+
     def _monitor_localization(self, go_home):
-        deadline = time.monotonic() + 30.0
-        stable_count = 0
-        while rclpy.ok() and time.monotonic() < deadline:
-            with self.lock:
-                if not self.localizing_active:
-                    return
-                covariance = self.amcl_xy_cov
-            stable_count = stable_count + 1 if covariance < 0.08 else 0
-            if stable_count >= 5:
-                break
-            time.sleep(0.5)
+        deadline = time.monotonic() + 35.0
+        stable_ticks = 0
+        rot_msg = Twist()
+        rot_msg.angular.z = 0.35
+        try:
+            time.sleep(0.6)
+            while rclpy.ok() and time.monotonic() < deadline:
+                with self.lock:
+                    if not self.localizing_active:
+                        return
+                    covariance = self.amcl_xy_cov
+                if covariance < 0.08:
+                    stable_ticks += 1
+                    self.cmd_vel_pub.publish(Twist())
+                else:
+                    stable_ticks = 0
+                    self.cmd_vel_pub.publish(rot_msg)
+                if stable_ticks >= 15:
+                    break
+                time.sleep(0.1)
+        finally:
+            self._publish_zero_vel()
+
         with self.lock:
+            was_active = self.localizing_active
             self.localizing_active = False
             covariance = self.amcl_xy_cov
-        if stable_count >= 5:
+
+        if not was_active:
+            return
+
+        if stable_ticks >= 15:
             if go_home:
-                self.navigate_to_room("Home", source="ADMIN")
+                ok, msg = self.navigate_to_room("Home", source="ADMIN")
+                if not ok:
+                    with self.lock:
+                        self.nav_status.update({"state": "IDLE", "message": msg})
             else:
                 with self.lock:
                     self.nav_status.update({
                         "state": "IDLE",
-                        "message": f"Estimasi posisi stabil (kovariansi = {covariance} m²).",
+                        "target_room": "-",
+                        "message": f"Lokalisasi konvergen (kovariansi = {covariance} m²).",
                     })
         else:
             with self.lock:
                 self.nav_status.update({
                     "state": "ABORTED",
-                    "message": f"Lokalisasi belum konvergen (kovariansi = {covariance} m²).",
+                    "target_room": "-",
+                    "message": f"Lokalisasi belum konvergen dalam 35 dtk (kovariansi = {covariance} m²).",
                 })
 
     def navigate_to_room(self, room_id, source="ADMIN"):
         if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id):
             return False, "ID tujuan tidak valid."
         with self.lock:
+            if self.switching_mode:
+                return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
             if self.localizing_active or self.goal_pending or self.active_goal_handle:
@@ -468,7 +727,7 @@ class RoomNavNode(Node):
             if not room:
                 return False, "Tujuan tidak ditemukan."
             if not room.get("calibrated", False):
-                return False, f"{room.get('label', room_id)} belum dikalibrasi."
+                return False, f"{room.get('label', room_id)} ({self.active_mode.upper()}) belum dikalibrasi."
             room = dict(room)
             self.goal_pending = True
         if not self.nav_client.wait_for_server(timeout_sec=2.0):
@@ -551,6 +810,7 @@ class RoomNavNode(Node):
 
     def shutdown_jetson(self):
         self.cancel_navigation(source="ADMIN")
+        self.stop_navigation_stack()
         with self.lock:
             self.nav_status.update({
                 "state": "SHUTTING_DOWN",
@@ -643,6 +903,7 @@ CLIENT_HTML = """<!doctype html>
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
   .title-group h1{font-size:1.15rem;margin:0;color:var(--primary-dark)}
   .title-group small{color:var(--muted);font-size:.8rem}
+  .mode-tag{display:inline-block;background:#e0f2fe;color:#0369a1;font-weight:700;font-size:.75rem;padding:2px 8px;border-radius:6px;margin-left:6px}
   .btn-out{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;padding:9px 14px;border-radius:9px;font-weight:600;cursor:pointer}
   .lock-alert{display:none;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:12px 16px;border-radius:12px;margin-bottom:14px;font-size:.88rem;font-weight:600}
   .status-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:18px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:0 2px 6px rgba(15,23,42,.04)}
@@ -672,7 +933,7 @@ CLIENT_HTML = """<!doctype html>
 <main>
   <header>
     <div class="title-group">
-      <h1>RAMABOT V3 — Panel Layanan Ruangan</h1>
+      <h1>RAMABOT V3 — Panel Layanan Ruangan <span class="mode-tag" id="modeBadge">4D LiDAR</span></h1>
       <small>Antarmuka operasional pengantaran · Bukan alat diagnosis medis</small>
     </div>
     <button class="btn-out" onclick="logout()">Keluar</button>
@@ -708,13 +969,14 @@ async function refresh(){
   try{
     const d=await request('/api/client/state');
     const st=d.status.state;
+    document.getElementById('modeBadge').textContent=d.mode_label||d.mode.toUpperCase();
     stateEl.textContent=st;
-    pillEl.className='pill '+(st==='ARRIVED'?'arr':(st==='NAVIGATING'||st==='SENDING'||st==='LOCALIZING')?'nav':(st==='ABORTED'||st==='REJECTED')?'err':'');
+    pillEl.className='pill '+(st==='ARRIVED'?'arr':(st==='NAVIGATING'||st==='SENDING'||st==='LOCALIZING'||st==='SWITCHING')?'nav':(st==='ABORTED'||st==='REJECTED')?'err':'');
     msgEl.textContent=d.status.message;
     targetEl.textContent=d.status.target_room;
     distEl.textContent=d.status.distance_remaining;
     lockEl.style.display=d.client_locked?'block':'none';
-    stopEl.disabled=d.client_locked;
+    stopEl.disabled=d.client_locked||d.switching_mode;
 
     if(roomsEl.children.length===0){
       for(const [id,room] of Object.entries(d.rooms)){
@@ -724,7 +986,7 @@ async function refresh(){
         card.innerHTML=`<div><h3></h3><p>${isHome?'Kembalikan robot ke pangkalan awal':'Kirim robot ke depan pintu ruangan'}</p></div><button class="btn-go">${isHome?'Kembali ke Base':'Kirim ke Ruangan'}</button>`;
         card.querySelector('h3').textContent=room.label;
         const btn=card.querySelector('button');
-        btn.disabled=!room.calibrated||d.client_locked;
+        btn.disabled=!room.calibrated||d.client_locked||d.switching_mode;
         btn.addEventListener('click',()=>navigate(id));
         roomsEl.append(card);
       }
@@ -733,7 +995,7 @@ async function refresh(){
       for(const room of Object.values(d.rooms)){
         const c=roomsEl.children[i++];
         c.querySelector('h3').textContent=room.label;
-        c.querySelector('button').disabled=!room.calibrated||d.client_locked;
+        c.querySelector('button').disabled=!room.calibrated||d.client_locked||d.switching_mode;
       }
     }
   }catch(e){noticeEl.textContent=e.message;}
@@ -770,6 +1032,9 @@ ADMIN_HTML = """<!doctype html>
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px}
   header h1{font-size:1.18rem;margin:0;color:var(--sky)}
   header small{color:var(--muted);font-size:.8rem}
+  .mode-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  select{padding:8px 12px;border-radius:8px;border:1px solid #38bdf8;background:#0f172a;color:#f8fafc;font-weight:700;font-size:.84rem;cursor:pointer}
+  select:disabled{opacity:.5;cursor:not-allowed}
   .btn-out{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
   .hud{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}
   .metric{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
@@ -780,7 +1045,9 @@ ADMIN_HTML = """<!doctype html>
   .pose-line{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;color:#cbd5e1;margin-bottom:14px}
   .actions{display:flex;gap:8px;flex-wrap:wrap}
   button{padding:9px 14px;border-radius:8px;border:0;font-weight:700;font-size:.84rem;cursor:pointer}
+  button:disabled{opacity:.45;cursor:not-allowed}
   .btn-blue{background:var(--blue);color:#fff}
+  .btn-teal{background:#0d9488;color:#fff}
   .btn-amber{background:var(--amber);color:#451a03}
   .btn-purple{background:#7c3aed;color:#fff}
   .btn-red{background:var(--red);color:#fff}
@@ -804,12 +1071,19 @@ ADMIN_HTML = """<!doctype html>
       <h1>RAMABOT V3 — Admin &amp; Telemetry Console</h1>
       <small id="netInfo">Memuat informasi jaringan Jetson Xavier NX...</small>
     </div>
-    <button class="btn-out" onclick="logout()">Keluar</button>
+    <div class="mode-bar">
+      <label for="modeSelect" style="font-size:.78rem;color:#94a3b8;font-weight:700">MODE SENSOR:</label>
+      <select id="modeSelect">
+        <option value="4d">4D LiDAR (Unitree L1 + 3D ICP)</option>
+        <option value="2d">2D LiDAR (RPLidar A2M8 + AMCL)</option>
+      </select>
+      <button class="btn-out" onclick="logout()">Keluar</button>
+    </div>
   </header>
 
   <section class="hud">
     <div class="metric"><div class="k">Status Nav2</div><div class="v" id="hudState">IDLE</div></div>
-    <div class="metric"><div class="k">Kovariansi AMCL</div><div class="v" id="hudCov">-</div></div>
+    <div class="metric"><div class="k" id="hudLocLabel">Lokalisasi</div><div class="v" id="hudCov">-</div></div>
     <div class="metric"><div class="k">Memori Jetson</div><div class="v" id="hudRam">-</div></div>
     <div class="metric"><div class="k">Suhu Board</div><div class="v" id="hudTemp">-</div></div>
   </section>
@@ -818,8 +1092,9 @@ ADMIN_HTML = """<!doctype html>
     <div class="status-line" id="statusMsg">Memuat status sistem...</div>
     <div class="pose-line" id="poseLine">Pose TF (map &rarr; base_link): menunggu data...</div>
     <div class="actions">
+      <button class="btn-teal" id="homePoseBtn" onclick="setHomePose()">Set Initial Pose (Home)</button>
       <button class="btn-blue" id="lockBtn" onclick="toggleLock()">Kunci Panel Operator</button>
-      <button class="btn-purple" onclick="localize()">Reinitialize AMCL</button>
+      <button class="btn-purple" id="amclBtn" onclick="localize()">Reinitialize AMCL</button>
       <button class="btn-red" onclick="cancelMove()">Hentikan Robot</button>
       <button class="btn-dark-red" onclick="shutdown()">Shutdown Jetson</button>
     </div>
@@ -829,7 +1104,19 @@ ADMIN_HTML = """<!doctype html>
   <p id="notice" role="status"></p>
 </main>
 <script>
-const roomsEl=document.getElementById('rooms');let locked=false;
+const roomsEl=document.getElementById('rooms');
+const modeSel=document.getElementById('modeSelect');
+let locked=false,currentMode='4d';
+
+modeSel.addEventListener('change',async ()=>{
+  const target=modeSel.value;
+  if(target===currentMode)return;
+  if(!confirm(`Beralih ke mode ${modeSel.options[modeSel.selectedIndex].text}? Stack sensor dan Nav2 akan dimulai ulang.`)){
+    modeSel.value=currentMode;return;
+  }
+  await post('/api/admin/switch_mode',{mode:target});
+});
+
 async function request(url,options={}){
   const r=await fetch(url,options);
   if(r.status===401){location.href='/login';throw Error('Sesi berakhir');}
@@ -838,14 +1125,29 @@ async function request(url,options={}){
 async function refresh(){
   try{
     const d=await request('/api/admin/state');
+    currentMode=d.mode||'4d';
+    if(document.activeElement!==modeSel)modeSel.value=currentMode;
+    modeSel.disabled=Boolean(d.switching_mode);
+
     document.getElementById('netInfo').textContent=`Host: ${d.hostname} · IP Aktif: ${(d.health.ips||[]).join(', ')||'-'}`;
     document.getElementById('hudState').textContent=`${d.status.state} (${d.status.distance_remaining} m)`;
-    document.getElementById('hudCov').textContent=d.pose.valid?`${d.pose.cov} m² ${d.pose.cov<0.08?'(OK)':'(TINGGI)'}`:'-';
+
+    const amclBtn=document.getElementById('amclBtn');
+    if(currentMode==='4d'){
+      document.getElementById('hudLocLabel').textContent='Lokalisasi 4D';
+      document.getElementById('hudCov').textContent=d.pose.valid?'3D ICP AKTIF':'MENUNGGU TF';
+      amclBtn.disabled=true;
+    }else{
+      document.getElementById('hudLocLabel').textContent='Kovariansi AMCL';
+      document.getElementById('hudCov').textContent=d.pose.valid?`${d.pose.cov} m² ${d.pose.cov<0.08?'(OK)':'(TINGGI)'}`:'-';
+      amclBtn.disabled=Boolean(d.switching_mode);
+    }
+
     document.getElementById('hudRam').textContent=d.health.ram;
     document.getElementById('hudTemp').textContent=d.health.temp;
     document.getElementById('statusMsg').textContent=d.status.message;
     document.getElementById('poseLine').textContent=d.pose.valid
-      ?`Pose TF: x=${d.pose.x} m, y=${d.pose.y} m, yaw=${d.pose.yaw_deg}°, qz=${d.pose.qz}, qw=${d.pose.qw}`
+      ?`Pose TF [${currentMode.toUpperCase()}]: x=${d.pose.x} m, y=${d.pose.y} m, yaw=${d.pose.yaw_deg}°, qz=${d.pose.qz}, qw=${d.pose.qw}`
       :'Pose TF (map -> base_link) belum tersedia.';
 
     locked=Boolean(d.client_locked);
@@ -862,7 +1164,7 @@ async function refresh(){
         card.querySelector('.coords').textContent=r.calibrated?`x=${r.x}, y=${r.y} (qz=${r.qz}, qw=${r.qw})`:'Belum dikalibrasi';
         const inp=card.querySelector('input');inp.value=r.label;
         const [goBtn,saveBtn]=card.querySelectorAll('button');
-        goBtn.disabled=!r.calibrated;
+        goBtn.disabled=!r.calibrated||Boolean(d.switching_mode);
         goBtn.addEventListener('click',()=>navigate(id));
         saveBtn.addEventListener('click',()=>saveWaypoint(id,inp.value));
         roomsEl.append(card);
@@ -871,9 +1173,11 @@ async function refresh(){
       let i=0;
       for(const r of Object.values(d.rooms)){
         const c=roomsEl.children[i++];
+        const inp=c.querySelector('input');
+        if(document.activeElement!==inp)inp.value=r.label;
         c.querySelector('h3').textContent=r.label;
         c.querySelector('.coords').textContent=r.calibrated?`x=${r.x}, y=${r.y} (qz=${r.qz}, qw=${r.qw})`:'Belum dikalibrasi';
-        c.querySelector('.btn-go').disabled=!r.calibrated;
+        c.querySelector('.btn-go').disabled=!r.calibrated||Boolean(d.switching_mode);
       }
     }
   }catch(e){document.getElementById('notice').textContent=e.message;}
@@ -882,6 +1186,7 @@ async function post(path,body={}){
   const d=await request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('notice').textContent=d.message||'';refresh();
 }
+function setHomePose(){post('/api/admin/set_home_pose');}
 function toggleLock(){post('/api/admin/toggle_lock',{locked:!locked});}
 function localize(){if(confirm('AMCL akan menyebar ulang partikel estimasi posisi. Lanjutkan?'))post('/api/admin/auto_localize',{go_home:false});}
 function navigate(room_id){post('/api/admin/navigate',{room_id});}
@@ -1052,6 +1357,10 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     ok, message = ros_node.navigate_to_room(body.get("room_id", ""), source="CLIENT")
                 elif path == "/api/client/cancel":
                     ok, message = ros_node.cancel_navigation(source="CLIENT")
+                elif path == "/api/admin/switch_mode":
+                    ok, message = ros_node.switch_navigation_mode(str(body.get("mode", "")).strip().lower())
+                elif path == "/api/admin/set_home_pose":
+                    ok, message = ros_node.publish_home_initial_pose()
                 elif path == "/api/admin/save_waypoint":
                     ok, message = ros_node.record_room_waypoint(body.get("room_id", ""), body.get("label", ""))
                 elif path == "/api/admin/navigate":
@@ -1076,7 +1385,7 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="RAMA authenticated local navigation dashboard")
+    parser = argparse.ArgumentParser(description="RAMA dual-LiDAR authenticated local navigation dashboard")
     parser.add_argument("--set-auth", choices=("admin", "operator"), help="Buat/perbarui akun role")
     parser.add_argument("--username", help="Username untuk --set-auth")
     parser.add_argument("--host", default="127.0.0.1", help="Default loopback; LAN gunakan 0.0.0.0 dengan TLS")
@@ -1084,6 +1393,8 @@ def main():
     parser.add_argument("--certfile", default=os.path.join(CERT_DIR, "cert.pem"), help="Sertifikat TLS")
     parser.add_argument("--keyfile", default=os.path.join(CERT_DIR, "key.pem"), help="Private key TLS")
     parser.add_argument("--auto-cert", action="store_true", help="Otomatis sinkronkan SAN sertifikat dengan IP DHCP aktif")
+    parser.add_argument("--mode", choices=("2d", "4d"), default=None, help="Override mode LiDAR awal (2d atau 4d)")
+    parser.add_argument("--no-autostart-stack", action="store_true", help="Jalankan UI saja tanpa meluncurkan ROS bringup/Nav2")
     args, _ = parser.parse_known_args()
 
     if args.set_auth:
@@ -1115,8 +1426,26 @@ def main():
     server = None
     executor = None
     ros_thread = None
+
+    def _cleanup():
+        if node is not None:
+            try:
+                node.stop_navigation_stack()
+            except Exception:
+                pass
+
+    atexit.register(_cleanup)
+
+    def _handle_sigterm(signum, frame):
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
-        node = RoomNavNode()
+        node = RoomNavNode(
+            initial_mode=args.mode,
+            autostart_stack=not args.no_autostart_stack,
+        )
         executor = MultiThreadedExecutor(num_threads=2)
         executor.add_node(node)
         ros_thread = threading.Thread(target=executor.spin, name="ros-executor", daemon=True)
@@ -1140,6 +1469,8 @@ def main():
         if server:
             server.shutdown()
             server.server_close()
+        if node:
+            node.stop_navigation_stack()
         if executor:
             executor.shutdown()
         if node:
