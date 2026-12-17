@@ -81,6 +81,7 @@ def generate_launch_description():
             "port": 8765,
             "address": "0.0.0.0",
             "send_buffer_limit": 10000000,
+            "best_effort_qos_topic_whitelist": ["(/scan.*)|(/camera/.*)|(/unilidar/.*)"],
             "use_sim_time": False
         }]
     )
