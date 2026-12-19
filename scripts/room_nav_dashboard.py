@@ -13,6 +13,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
@@ -26,17 +27,32 @@ from urllib.parse import urlsplit
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
+from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
+from rcl_interfaces.srv import SetParameters
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from std_srvs.srv import Empty
+from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
+from std_srvs.srv import Empty, SetBool, Trigger
 import tf2_ros
 import yaml
 
 WAYPOINT_DIR = os.path.expanduser("~/ramabot_waypoints")
 STATE_FILE = os.path.join(WAYPOINT_DIR, "dashboard_state.json")
+VISION_OVERRIDE_FILE = os.path.join(WAYPOINT_DIR, "vision_runtime_override.yaml")
+
+DEFAULT_VISION_TUNING = {
+    "standoff_distance": 1.35,
+    "emergency_stop_dist": 0.95,
+    "obs_stop_dist": 0.78,
+    "obs_slow_dist": 1.40,
+    "max_linear_vel": 0.48,
+    "idle_release_timeout": 8.0,
+}
 AUTH_FILE = os.path.join(WAYPOINT_DIR, "dashboard_auth.json")
 CERT_DIR = os.path.join(WAYPOINT_DIR, "certs")
 SESSION_COOKIE_NAME = "rama_session"
@@ -62,6 +78,14 @@ MODE_CONFIGS = {
         "bringup_launch": "robot_bringup_launch.py",
         "nav2_launch": "nav2_launch.py",
     },
+    "vision": {
+        "label": "Mode 3: Vision D435 (Crowd Follow + 2D LiDAR)",
+        "short": "Vision D435",
+        "map_reference": "d435_crowd_follow",
+        "waypoint_file": os.path.join(WAYPOINT_DIR, "waypoints_2d.yaml"),
+        "vision_pkg": "rama_vision_follow",
+        "vision_launch": "d435_crowd_follow_launch.py",
+    },
 }
 
 DEFAULT_ROOMS = {
@@ -74,6 +98,23 @@ DEFAULT_ROOMS = {
 
 EXTENSION_GET_HANDLERS = {}
 EXTENSION_POST_HANDLERS = {}
+
+# Skenario uji navigasi S1-S5 (identik dengan protokol Bab 3 / skrip CLI `uji`).
+# S5 berangkat dari R_MST_3_06 pada KEDUA mode agar rute dinamis setara (ceteris paribus).
+EXPERIMENT_ROOT = os.path.expanduser("~/ramabot_experiments")
+SENSOR_TAGS = {"2d": "RPLIDAR_A2M8", "4d": "UNITREE_L1"}
+SCENARIO_DEFS = {
+    "S1": {"label": "S1 · Home → R MST 3.03", "start": "Home", "legs": [("S1", "R_MST_3_03")]},
+    "S2": {"label": "S2 · Home → R MST 3.04", "start": "Home", "legs": [("S2", "R_MST_3_04")]},
+    "S3": {
+        "label": "S3 · Home → 3.03 → 3.05 → 3.06",
+        "start": "Home",
+        "legs": [("S3_1", "R_MST_3_03"), ("S3_2", "R_MST_3_05"), ("S3_3", "R_MST_3_06")],
+    },
+    "S4": {"label": "S4 · Home → R MST 3.06", "start": "Home", "legs": [("S4", "R_MST_3_06")]},
+    "S5": {"label": "S5 · 3.06 → 3.04 (pejalan kaki)", "start": "R_MST_3_06", "legs": [("S5", "R_MST_3_04")]},
+}
+SCENARIO_START_TOL_M = 0.60
 
 
 def _detect_local_ipv4s():
@@ -249,13 +290,30 @@ class RoomNavNode(Node):
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
         self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
+        self.nav_cancel_all_cli = self.create_client(CancelGoal, "navigate_to_pose/_action/cancel_goal")
         self.global_loc_client = self.create_client(Empty, "reinitialize_global_localization")
         self.cmd_vel_pub = self.create_publisher(Twist, "cmd_vel", 10)
         self.initialpose_pub = self.create_publisher(PoseWithCovarianceStamped, "initialpose", 10)
         self.amcl_sub = self.create_subscription(
             PoseWithCovarianceStamped, "amcl_pose", self._amcl_cb, 10
         )
+        self.vision_stats_sub = self.create_subscription(
+            String, "/human_detection/stats", self._vision_stats_cb, 10
+        )
+        self.vision_img_sub = self.create_subscription(
+            CompressedImage, "/human_detection/debug_image/compressed", self._vision_img_cb, 1
+        )
+        self.vision_lock_cli = self.create_client(Trigger, "/human_detection/lock_target")
+        self.vision_reset_cli = self.create_client(Trigger, "/human_detection/reset_lock")
+        self.vision_release_cli = self.create_client(Trigger, "/human_detection/release_target")
+        self.vision_enable_cli = self.create_client(SetBool, "/follower/set_enabled")
+        self.follower_param_cli = self.create_client(SetParameters, "/safe_follower/set_parameters")
+        self.detector_param_cli = self.create_client(SetParameters, "/crowd_detector/set_parameters")
         self.lock = threading.RLock()
+        self.vision_stats = {}
+        self._vision_jpeg = None
+        self._vision_jpeg_ts = 0.0
+        self.vision_tuning = self._load_vision_tuning()
         self.active_mode = initial_mode if initial_mode in MODE_CONFIGS else self._load_saved_mode()
         self.waypoints = self._load_waypoints_for_mode(self.active_mode)
         self.active_goal_handle = None
@@ -264,6 +322,14 @@ class RoomNavNode(Node):
         self.localizing_active = False
         self.client_locked = False
         self.switching_mode = False
+        self.scenario_active = False
+        self._scenario_cancel = threading.Event()
+        self._scenario_proc = None
+        self._scenario_goal_handle = None
+        self.scenario_status = {
+            "active": False, "code": "-", "rep": 0, "reps": 0, "leg": "-",
+            "phase": "Siap", "session_dir": "-", "results": [],
+        }
         self._stack_generation = 0
         self._bringup_proc = None
         self._nav2_proc = None
@@ -308,6 +374,184 @@ class RoomNavNode(Node):
         covariance = msg.pose.covariance
         with self.lock:
             self.amcl_xy_cov = round(float(covariance[0] + covariance[7]), 4)
+
+    @staticmethod
+    def _load_vision_tuning():
+        cfg = dict(DEFAULT_VISION_TUNING)
+        try:
+            if os.path.exists(VISION_OVERRIDE_FILE):
+                with open(VISION_OVERRIDE_FILE, "r", encoding="utf-8") as f:
+                    raw = yaml.safe_load(f) or {}
+                sf = (raw.get("safe_follower") or {}).get("ros__parameters") or {}
+                cd = (raw.get("crowd_detector") or {}).get("ros__parameters") or {}
+                for k in ("standoff_distance", "emergency_stop_dist", "obs_stop_dist", "obs_slow_dist", "max_linear_vel"):
+                    if k in sf:
+                        cfg[k] = float(sf[k])
+                if "idle_release_timeout" in cd:
+                    cfg["idle_release_timeout"] = float(cd["idle_release_timeout"])
+        except Exception:
+            pass
+        return cfg
+
+    def _save_vision_tuning(self, cfg):
+        os.makedirs(WAYPOINT_DIR, exist_ok=True)
+        payload = {
+            "safe_follower": {
+                "ros__parameters": {
+                    "standoff_distance": round(float(cfg["standoff_distance"]), 3),
+                    "emergency_stop_dist": round(float(cfg["emergency_stop_dist"]), 3),
+                    "obs_stop_dist": round(float(cfg["obs_stop_dist"]), 3),
+                    "obs_slow_dist": round(float(cfg["obs_slow_dist"]), 3),
+                    "max_linear_vel": round(float(cfg["max_linear_vel"]), 3),
+                }
+            },
+            "crowd_detector": {
+                "ros__parameters": {
+                    "idle_release_timeout": round(float(cfg["idle_release_timeout"]), 2),
+                }
+            },
+        }
+        fd, temp_path = tempfile.mkstemp(prefix=".vision-override-", dir=WAYPOINT_DIR)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                yaml.safe_dump(payload, stream, sort_keys=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, VISION_OVERRIDE_FILE)
+        except Exception:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _vision_stats_cb(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except Exception:
+            return
+        with self.lock:
+            self.vision_stats = data
+            if self.active_mode == "vision" and not self.switching_mode:
+                st = str(data.get("state", "UNLOCKED"))
+                mot = str(data.get("motion", "IDLE"))
+                tid = int(data.get("target_id", 0))
+                crowd = int(data.get("crowd", 0))
+                fps = data.get("fps", 0.0)
+                dist = float(data.get("dist", 0.0)) if "dist" in data else 0.0
+                lc = data.get("lidar_c", data.get("clr_c", "-"))
+                self.nav_status.update({
+                    "state": f"{st} / {mot}",
+                    "target_room": f"ID #{tid} (Crowd: {crowd})" if tid > 0 else f"Standby (Crowd: {crowd})",
+                    "distance_remaining": round(dist, 2),
+                    "message": f"Vision D435 {fps} FPS · Target={st} (ID #{tid}) · Gerak={mot} · LiDAR Depan={lc} m",
+                })
+
+    def _vision_img_cb(self, msg):
+        with self.lock:
+            self._vision_jpeg = bytes(msg.data)
+            self._vision_jpeg_ts = time.monotonic()
+
+    def get_vision_jpeg(self):
+        with self.lock:
+            if self._vision_jpeg and (time.monotonic() - self._vision_jpeg_ts) < 5.0:
+                return self._vision_jpeg
+        return None
+
+    @staticmethod
+    def _call_client_sync(client, request, timeout_sec=1.5):
+        if not client.wait_for_service(timeout_sec=0.6):
+            return None
+        done = threading.Event()
+        future = client.call_async(request)
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(timeout=timeout_sec):
+            return None
+        try:
+            return future.result()
+        except Exception:
+            return None
+
+    def execute_vision_action(self, action, source="ADMIN"):
+        with self.lock:
+            if source == "CLIENT" and self.client_locked:
+                return False, "Panel operator sedang dikunci oleh Administrator."
+            if self.active_mode != "vision":
+                return False, "Aktifkan Mode 3 (Vision D435) terlebih dahulu."
+            if self.switching_mode:
+                return False, "Sistem sedang menyalakan stack Vision D435, mohon tunggu."
+
+        if action == "lock_target":
+            res = self._call_client_sync(self.vision_lock_cli, Trigger.Request())
+        elif action == "reset_lock":
+            res = self._call_client_sync(self.vision_reset_cli, Trigger.Request())
+        elif action == "release_target":
+            res = self._call_client_sync(self.vision_release_cli, Trigger.Request())
+        elif action in ("enable_follow", "pause_follow"):
+            req = SetBool.Request()
+            req.data = (action == "enable_follow")
+            if not req.data:
+                self._publish_zero_vel()
+            res = self._call_client_sync(self.vision_enable_cli, req)
+        else:
+            return False, "Aksi Vision tidak dikenal."
+
+        if res is None:
+            return False, "Node Vision D435 belum siap merespons layanan."
+        return bool(res.success), str(res.message)
+
+    def update_vision_safety_params(self, body):
+        try:
+            standoff = max(0.80, min(2.50, float(body.get("standoff_distance", self.vision_tuning["standoff_distance"]))))
+            estop = max(0.55, min(standoff - 0.15, float(body.get("emergency_stop_dist", self.vision_tuning["emergency_stop_dist"]))))
+            obs_stop = max(0.45, min(1.50, float(body.get("obs_stop_dist", self.vision_tuning["obs_stop_dist"]))))
+            obs_slow = max(obs_stop + 0.20, min(2.40, float(body.get("obs_slow_dist", self.vision_tuning["obs_slow_dist"]))))
+            vmax = max(0.15, min(0.65, float(body.get("max_linear_vel", self.vision_tuning["max_linear_vel"]))))
+            idle_t = max(0.0, min(60.0, float(body.get("idle_release_timeout", self.vision_tuning["idle_release_timeout"]))))
+        except (TypeError, ValueError):
+            return False, "Nilai parameter jarak aman harus berupa angka valid."
+
+        new_cfg = {
+            "standoff_distance": round(standoff, 2),
+            "emergency_stop_dist": round(estop, 2),
+            "obs_stop_dist": round(obs_stop, 2),
+            "obs_slow_dist": round(obs_slow, 2),
+            "max_linear_vel": round(vmax, 2),
+            "idle_release_timeout": round(idle_t, 1),
+        }
+        with self.lock:
+            self.vision_tuning = new_cfg
+            self._save_vision_tuning(new_cfg)
+            is_vis = (self.active_mode == "vision" and not self.switching_mode)
+
+        def _mk_double_param(name, val):
+            p = Parameter()
+            p.name = name
+            p.value = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(val))
+            return p
+
+        applied_live = False
+        if is_vis:
+            req_f = SetParameters.Request()
+            req_f.parameters = [
+                _mk_double_param("standoff_distance", new_cfg["standoff_distance"]),
+                _mk_double_param("emergency_stop_dist", new_cfg["emergency_stop_dist"]),
+                _mk_double_param("obs_stop_dist", new_cfg["obs_stop_dist"]),
+                _mk_double_param("obs_slow_dist", new_cfg["obs_slow_dist"]),
+                _mk_double_param("max_linear_vel", new_cfg["max_linear_vel"]),
+            ]
+            res_f = self._call_client_sync(self.follower_param_cli, req_f)
+            req_d = SetParameters.Request()
+            req_d.parameters = [_mk_double_param("idle_release_timeout", new_cfg["idle_release_timeout"])]
+            self._call_client_sync(self.detector_param_cli, req_d)
+            applied_live = (res_f is not None)
+
+        suffix = "dan langsung diterapkan real-time!" if applied_live else "(tersimpan permanen untuk saat Mode 3 aktif)."
+        return True, (
+            f"Jarak aman disimpan (Kamera={new_cfg['standoff_distance']}m, "
+            f"LiDAR Stop={new_cfg['obs_stop_dist']}m, Slow={new_cfg['obs_slow_dist']}m) {suffix}"
+        )
 
     def _load_waypoints_for_mode(self, mode):
         os.makedirs(WAYPOINT_DIR, exist_ok=True)
@@ -396,11 +640,11 @@ class RoomNavNode(Node):
 
     def switch_navigation_mode(self, new_mode):
         if new_mode not in MODE_CONFIGS:
-            return False, "Mode LiDAR tidak dikenal (pilih 2d atau 4d)."
+            return False, "Mode sensor tidak dikenal (pilih 2d, 4d, atau vision)."
         with self.lock:
             if self.switching_mode:
                 return False, "Proses pergantian mode sedang berjalan, mohon tunggu."
-            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.localizing_active or self.goal_pending or self.active_goal_handle or self.scenario_active:
                 return False, "Hentikan navigasi aktif terlebih dahulu sebelum mengganti mode sensor."
             self.switching_mode = True
             self.active_mode = new_mode
@@ -428,6 +672,27 @@ class RoomNavNode(Node):
             with self.lock:
                 self._stack_generation += 1
                 gen = self._stack_generation
+
+            if mode == "vision":
+                vis_cmd = ["ros2", "launch", cfg["vision_pkg"], cfg["vision_launch"]]
+                self.get_logger().info(f"Menjalankan Mode 3 Vision: {' '.join(vis_cmd)}")
+                v_proc = subprocess.Popen(vis_cmd, start_new_session=True)
+                time.sleep(2.5)
+                with self.lock:
+                    if self._stack_generation != gen:
+                        self._terminate_proc_group(v_proc, "vision_follow", self.get_logger())
+                        return
+                    self._bringup_proc = v_proc
+                    self._nav2_proc = None
+                    self.switching_mode = False
+                    self.vision_stats = {}
+                    self.nav_status.update({
+                        "state": "VISION_READY",
+                        "target_room": "Crowd Follow",
+                        "distance_remaining": 0.0,
+                        "message": f"{cfg['label']} aktif — berdiri di depan D435 untuk mengunci target.",
+                    })
+                return
 
             bringup_cmd = ["ros2", "launch", "rama_navigation", cfg["bringup_launch"]]
             nav2_cmd = ["ros2", "launch", "rama_navigation", cfg["nav2_launch"]]
@@ -547,8 +812,10 @@ class RoomNavNode(Node):
         return dict(values)
 
     def get_current_pose(self):
+        ref_frame = "odom" if self.active_mode == "vision" else "map"
+        child_frame = "base_footprint" if self.active_mode == "vision" else "base_link"
         try:
-            transform = self.tf_buffer.lookup_transform("map", "base_link", rclpy.time.Time())
+            transform = self.tf_buffer.lookup_transform(ref_frame, child_frame, rclpy.time.Time())
             t = transform.transform.translation
             r = transform.transform.rotation
             yaw = math.degrees(math.atan2(2 * (r.w * r.z + r.x * r.y),
@@ -580,6 +847,7 @@ class RoomNavNode(Node):
                 "rooms": rooms,
                 "status": dict(self.nav_status),
                 "client_locked": self.client_locked,
+                "vision": dict(self.vision_stats),
             }
 
     def get_admin_snapshot(self, username="admin"):
@@ -589,6 +857,7 @@ class RoomNavNode(Node):
             locked = self.client_locked
             mode = self.active_mode
             switching = self.switching_mode
+            scenario = json.loads(json.dumps(self.scenario_status))
         return {
             "user": username,
             "hostname": f"{socket.gethostname()}.local",
@@ -601,6 +870,10 @@ class RoomNavNode(Node):
             "rooms": rooms,
             "status": status,
             "client_locked": locked,
+            "vision": dict(self.vision_stats),
+            "vision_tuning": dict(self.vision_tuning),
+            "scenario": scenario,
+            "scenario_defs": {k: v["label"] for k, v in SCENARIO_DEFS.items()},
         }
 
     def set_client_lock(self, locked):
@@ -635,7 +908,8 @@ class RoomNavNode(Node):
         with self.lock:
             if self.active_mode != "2d":
                 return False, "Reinitialize AMCL hanya tersedia pada Mode 2D LiDAR."
-            if self.switching_mode or self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.switching_mode or self.localizing_active or self.goal_pending or self.active_goal_handle \
+                    or self.scenario_active:
                 return False, "Hentikan proses navigasi aktif sebelum lokalisasi."
             if go_home and not self.waypoints.get("Home", {}).get("calibrated", False):
                 return False, "Waypoint Home belum dikalibrasi."
@@ -721,7 +995,7 @@ class RoomNavNode(Node):
                 return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
-            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+            if self.localizing_active or self.goal_pending or self.active_goal_handle or self.scenario_active:
                 return False, "Robot sedang menjalankan tugas aktif."
             room = self.waypoints.get(room_id)
             if not room:
@@ -796,9 +1070,18 @@ class RoomNavNode(Node):
         with self.lock:
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
+            scenario_running = self.scenario_active
+        if scenario_running:
+            return self.stop_scenario()
+        with self.lock:
+            is_vision = (self.active_mode == "vision")
             was_localizing = self.localizing_active
             self.localizing_active = False
             handle = self.active_goal_handle
+        if is_vision:
+            ok, msg = self.execute_vision_action("pause_follow", source=source)
+            self._publish_zero_vel()
+            return True, (msg if ok else "Perintah berhenti darurat dikirim ke roda.")
         if handle:
             handle.cancel_goal_async()
             return True, "Perintah berhenti dikirim ke Nav2."
@@ -807,6 +1090,269 @@ class RoomNavNode(Node):
                 self.nav_status.update({"state": "CANCELED", "message": "Lokalisasi dihentikan."})
             return True, "Lokalisasi dihentikan."
         return False, "Tidak ada pergerakan aktif."
+
+    # ------------------------------------------------------------------
+    # Skenario uji otomatis S1-S5 (tombol demonstrasi / rerun eksperimen)
+    # ------------------------------------------------------------------
+    def _set_scenario(self, **kw):
+        with self.lock:
+            self.scenario_status.update(kw)
+
+    def start_scenario(self, code, reps=1, record_bag=False):
+        code = str(code).upper().strip()
+        if code not in SCENARIO_DEFS:
+            return False, "Kode skenario harus S1, S2, S3, S4, atau S5."
+        try:
+            reps = int(reps)
+        except (TypeError, ValueError):
+            return False, "Jumlah replikasi tidak valid."
+        if not 1 <= reps <= 10:
+            return False, "Jumlah replikasi harus 1-10."
+        spec = SCENARIO_DEFS[code]
+        with self.lock:
+            mode = self.active_mode
+            if mode not in SENSOR_TAGS:
+                return False, "Skenario S1-S5 hanya untuk Mode 2D atau Mode 4D LiDAR."
+            if self.switching_mode:
+                return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
+            if self.scenario_active or self.localizing_active or self.goal_pending or self.active_goal_handle:
+                return False, "Robot sedang menjalankan tugas aktif."
+            needed = [spec["start"]] + [target for _, target in spec["legs"]]
+            for room_id in needed:
+                if not self.waypoints.get(room_id, {}).get("calibrated", False):
+                    return False, f"Waypoint {room_id} ({mode.upper()}) belum dikalibrasi."
+            self.scenario_active = True
+            self._scenario_cancel.clear()
+            session_dir = os.path.join(EXPERIMENT_ROOT, f"sesi_{time.strftime('%Y%m%d')}")
+            self.scenario_status = {
+                "active": True, "code": code, "rep": 0, "reps": reps, "leg": "-",
+                "phase": "Menyiapkan sesi...", "session_dir": session_dir,
+                "results": list(self.scenario_status.get("results", []))[-15:],
+            }
+        threading.Thread(
+            target=self._scenario_worker,
+            args=(code, reps, bool(record_bag), mode, session_dir),
+            daemon=True,
+        ).start()
+        return True, f"Skenario {code} ({mode.upper()}, {reps}x) dimulai. Data: {session_dir}"
+
+    def _snapshot_session_config(self, session_dir, mode):
+        snap_dir = os.path.join(session_dir, "config_snapshot")
+        try:
+            os.makedirs(snap_dir, exist_ok=True)
+            from ament_index_python.packages import get_package_share_directory
+            cfg_dir = os.path.join(get_package_share_directory("rama_navigation"), "config")
+            for name in ("nav2_params.yaml", "nav2_params_3d.yaml"):
+                src = os.path.join(cfg_dir, name)
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(snap_dir, name))
+            wp_src = MODE_CONFIGS[mode]["waypoint_file"]
+            if os.path.isfile(wp_src):
+                shutil.copy2(wp_src, os.path.join(snap_dir, os.path.basename(wp_src)))
+            commit = "-"
+            try:
+                commit = subprocess.check_output(
+                    ["git", "-C", os.path.expanduser("~/rama_nav_ws/src/rama_navigation"),
+                     "rev-parse", "--short", "HEAD"], text=True, timeout=3.0,
+                ).strip()
+            except Exception:
+                pass
+            with open(os.path.join(snap_dir, "git_commit.txt"), "w", encoding="utf-8") as f:
+                f.write(f"{commit}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+        except Exception as exc:
+            self.get_logger().warning(f"Snapshot konfigurasi sesi gagal: {exc}")
+
+    def _distance_to_room(self, room_id):
+        pose = self.get_current_pose()
+        with self.lock:
+            room = self.waypoints.get(room_id, {})
+        if not pose.get("valid") or "x" not in room:
+            return 999.0
+        return math.hypot(float(room["x"]) - pose["x"], float(room["y"]) - pose["y"])
+
+    def _nav_goal_blocking(self, room_id):
+        """Kirim goal Nav2 (tidak dicatat sebagai trial) dan tunggu hasilnya."""
+        with self.lock:
+            room = dict(self.waypoints.get(room_id) or {})
+        if not room.get("calibrated", False):
+            return "INVALID"
+        if not self.nav_client.wait_for_server(timeout_sec=5.0):
+            return "NO_SERVER"
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(room["x"])
+        goal.pose.pose.position.y = float(room["y"])
+        goal.pose.pose.orientation.z = float(room["qz"])
+        goal.pose.pose.orientation.w = float(room["qw"])
+        done = threading.Event()
+        box = {"status": "CANCELED"}
+        names = {
+            GoalStatus.STATUS_SUCCEEDED: "SUCCEEDED",
+            GoalStatus.STATUS_ABORTED: "ABORTED",
+            GoalStatus.STATUS_CANCELED: "CANCELED",
+        }
+
+        def on_result(res_future):
+            try:
+                box["status"] = names.get(res_future.result().status, "ABORTED")
+            except Exception:
+                box["status"] = "ABORTED"
+            done.set()
+
+        def on_response(fut):
+            try:
+                handle = fut.result()
+            except Exception:
+                box["status"] = "ERROR"
+                done.set()
+                return
+            if not handle.accepted:
+                box["status"] = "REJECTED"
+                done.set()
+                return
+            with self.lock:
+                self._scenario_goal_handle = handle
+            handle.get_result_async().add_done_callback(on_result)
+
+        self.nav_client.send_goal_async(goal, feedback_callback=self._feedback_cb).add_done_callback(on_response)
+        while not done.wait(0.2):
+            if self._scenario_cancel.is_set():
+                with self.lock:
+                    handle = self._scenario_goal_handle
+                if handle:
+                    handle.cancel_goal_async()
+                done.wait(5.0)
+                break
+        with self.lock:
+            self._scenario_goal_handle = None
+        return box["status"]
+
+    def _run_logger_leg(self, sensor, leg_code, trial, target, record_bag, session_dir, waypoint_file):
+        cmd = [
+            "ros2", "run", "rama_navigation", "run_experiment_logger.py",
+            "--sensor", sensor, "--scenario", leg_code, "--trial", str(trial),
+            "--target", target, "--out-dir", session_dir, "--waypoints", waypoint_file,
+        ]
+        if not record_bag:
+            cmd.append("--no-bag")
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            bufsize=1, start_new_session=True, env=env,
+        )
+        with self.lock:
+            self._scenario_proc = proc
+        result = None
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith("RESULT_JSON "):
+                    try:
+                        result = json.loads(line[len("RESULT_JSON "):])
+                    except json.JSONDecodeError:
+                        pass
+                elif "[MULAI]" in line or "PERINGATAN" in line:
+                    self.get_logger().info(f"[SKENARIO] {line[-160:]}")
+            proc.wait(timeout=10.0)
+        except Exception as exc:
+            self.get_logger().warning(f"Logger skenario berhenti: {exc}")
+        finally:
+            with self.lock:
+                self._scenario_proc = None
+        return result
+
+    def _scenario_worker(self, code, reps, record_bag, mode, session_dir):
+        spec = SCENARIO_DEFS[code]
+        sensor = SENSOR_TAGS[mode]
+        waypoint_file = MODE_CONFIGS[mode]["waypoint_file"]
+        final_state, final_msg = "ARRIVED", f"Skenario {code} selesai ({reps}x)."
+        try:
+            self._snapshot_session_config(session_dir, mode)
+            for rep in range(1, reps + 1):
+                if self._scenario_cancel.is_set():
+                    break
+                # 1. Pastikan robot berada di titik awal skenario (tidak dicatat sebagai trial)
+                if self._distance_to_room(spec["start"]) > SCENARIO_START_TOL_M:
+                    self._set_scenario(rep=rep, leg="-", phase=f"Menuju titik awal {spec['start']}...")
+                    with self.lock:
+                        self.nav_status.update({
+                            "state": "NAVIGATING", "target_room": spec["start"],
+                            "message": f"[{code}] Menuju titik awal {spec['start']} (tidak direkam).",
+                        })
+                    status = self._nav_goal_blocking(spec["start"])
+                    if status != "SUCCEEDED":
+                        final_state, final_msg = "ABORTED", f"[{code}] Gagal mencapai titik awal ({status})."
+                        break
+                self._set_scenario(rep=rep, phase="Stabilisasi lokalisasi 3 detik...")
+                if self._scenario_cancel.wait(3.0):
+                    break
+                # 2. Jalankan seluruh segmen skenario dengan logger eksperimen resmi
+                for idx, (leg_code, target) in enumerate(spec["legs"], start=1):
+                    if self._scenario_cancel.is_set():
+                        break
+                    leg_txt = f"{leg_code} → {target} ({idx}/{len(spec['legs'])})"
+                    self._set_scenario(rep=rep, leg=leg_txt, phase=f"Replikasi {rep}/{reps}: {leg_txt}")
+                    with self.lock:
+                        self.nav_status.update({
+                            "state": "NAVIGATING", "target_room": target, "distance_remaining": 0.0,
+                            "message": f"[{code} {rep}/{reps}] Segmen {leg_txt} sedang direkam.",
+                        })
+                    res = self._run_logger_leg(sensor, leg_code, rep, target, record_bag, session_dir, waypoint_file)
+                    if res is None:
+                        if not self._scenario_cancel.is_set():
+                            final_state, final_msg = "ABORTED", f"[{code}] Logger segmen {leg_code} gagal (cek log)."
+                        break
+                    with self.lock:
+                        self.scenario_status["results"] = (self.scenario_status["results"] + [res])[-15:]
+                    if res.get("status") != "SUCCEEDED":
+                        final_state, final_msg = "ABORTED", f"[{code} {rep}/{reps}] Segmen {leg_code} {res.get('status')}."
+                        break
+                    if idx < len(spec["legs"]) and self._scenario_cancel.wait(2.0):
+                        break
+                if final_state != "ARRIVED" or self._scenario_cancel.is_set():
+                    break
+            if self._scenario_cancel.is_set():
+                final_state, final_msg = "CANCELED", f"Skenario {code} dihentikan operator."
+        except Exception as exc:
+            final_state, final_msg = "ABORTED", f"Skenario {code} error: {exc}"
+            self.get_logger().error(final_msg)
+        finally:
+            self._publish_zero_vel()
+            with self.lock:
+                self.scenario_active = False
+                self.scenario_status.update({"active": False, "phase": final_msg, "leg": "-"})
+                self.nav_status.update({"state": final_state, "message": final_msg, "distance_remaining": 0.0})
+
+    def stop_scenario(self):
+        with self.lock:
+            if not self.scenario_active:
+                return False, "Tidak ada skenario yang berjalan."
+            proc = self._scenario_proc
+            handle = self._scenario_goal_handle
+        self._scenario_cancel.set()
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except Exception:
+                pass
+        if handle:
+            handle.cancel_goal_async()
+        if self.nav_cancel_all_cli.wait_for_service(timeout_sec=1.0):
+            self.nav_cancel_all_cli.call_async(CancelGoal.Request())
+        self._publish_zero_vel()
+
+        def force_kill(p):
+            time.sleep(4.0)
+            if p and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+        threading.Thread(target=force_kill, args=(proc,), daemon=True).start()
+        return True, "Perintah henti skenario dikirim (goal Nav2 dibatalkan, roda dihentikan)."
 
     def shutdown_jetson(self):
         self.cancel_navigation(source="ADMIN")
@@ -950,7 +1496,25 @@ CLIENT_HTML = """<!doctype html>
     <button class="btn-stop" id="stop" onclick="cancelMove()">Hentikan Robot</button>
   </section>
 
-  <h2>Pilih Tujuan Pengantaran</h2>
+  <section id="visionClientBox" style="display:none;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px">
+    <h2 style="margin-bottom:10px">Mode 3 — Pengikut Manusia (D435 Crowd Follow + 2D LiDAR)</h2>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;align-items:start">
+      <div style="background:#0f172a;border-radius:10px;overflow:hidden;text-align:center;min-height:180px;display:grid;place-items:center">
+        <img id="visImgClient" alt="Menunggu stream kamera D435..." style="width:100%;max-width:460px;display:block;color:#94a3b8;font-size:.82rem">
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-size:.86rem;color:var(--muted);line-height:1.6" id="visClientMeta">Menunggu telemetri kamera...</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <button class="btn-go" style="background:#059669" onclick="visAct('enable_follow')">Aktifkan Ikuti</button>
+          <button class="btn-go" style="background:#d97706" onclick="visAct('pause_follow')">Jeda Gerak</button>
+          <button class="btn-go" onclick="visAct('lock_target')">Kunci / Ganti Target</button>
+          <button class="btn-go" style="background:#475569" onclick="visAct('release_target')">Lepas Target</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <h2 id="roomsHeading">Pilih Tujuan Pengantaran</h2>
   <section class="grid" id="rooms"></section>
   <p id="notice" role="status"></p>
 </main>
@@ -977,6 +1541,19 @@ async function refresh(){
     distEl.textContent=d.status.distance_remaining;
     lockEl.style.display=d.client_locked?'block':'none';
     stopEl.disabled=d.client_locked||d.switching_mode;
+    const isVis=d.mode==='vision';
+    document.getElementById('visionClientBox').style.display=isVis?'block':'none';
+    document.getElementById('roomsHeading').style.display=isVis?'none':'block';
+    roomsEl.style.display=isVis?'none':'grid';
+    if(isVis){
+      const v=d.vision||{};
+      document.getElementById('visImgClient').src='/api/vision/frame.jpg?t='+Date.now();
+      document.getElementById('visClientMeta').innerHTML=
+        `Status Lock: <strong>${v.state||'-'}</strong> (ID #${v.target_id||0})<br>`+
+        `Kerumunan: <strong>${v.crowd||0}</strong> orang · FPS: <strong>${v.fps||0}</strong><br>`+
+        `Jarak Target: <strong>${v.dist!==undefined?v.dist+' m':'-'}</strong><br>`+
+        `2D LiDAR [m]: L <strong>${v.lidar_l??'-'}</strong> · C <strong>${v.lidar_c??'-'}</strong> · R <strong>${v.lidar_r??'-'}</strong>`;
+    }
 
     if(roomsEl.children.length===0){
       for(const [id,room] of Object.entries(d.rooms)){
@@ -1003,6 +1580,10 @@ async function refresh(){
 
 async function navigate(room_id){
   const d=await request('/api/client/navigate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room_id})});
+  noticeEl.textContent=d.message;refresh();
+}
+async function visAct(action){
+  const d=await request('/api/client/vision_action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});
   noticeEl.textContent=d.message;refresh();
 }
 async function cancelMove(){
@@ -1062,6 +1643,17 @@ ADMIN_HTML = """<!doctype html>
   .btn-go{background:var(--green);color:#052e16}
   .btn-go:disabled{background:#334155;color:#64748b;cursor:not-allowed}
   #notice{font-size:.85rem;color:var(--sky);min-height:1.3em;margin-top:12px;font-weight:600}
+  .scen-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:10px 0}
+  .btn-scen{background:#1e3a8a;color:#e0e7ff;border:1px solid #3b82f6;text-align:left;line-height:1.3}
+  .btn-scen b{display:block;font-size:1rem;color:#fff}
+  .scen-opts{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.8rem;color:#cbd5e1}
+  .scen-opts select{padding:6px 10px;font-size:.8rem}
+  .scen-opts input[type=checkbox]{width:auto;margin:0 4px 0 0}
+  #scenStatus{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;color:#fde68a;margin-top:10px;line-height:1.5}
+  .scen-table{width:100%;border-collapse:collapse;margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem}
+  .scen-table th,.scen-table td{border-bottom:1px solid var(--border);padding:4px 6px;text-align:right}
+  .scen-table th:first-child,.scen-table td:first-child{text-align:left}
+  .ok{color:#34d399}.bad{color:#f87171}
 </style>
 </head>
 <body>
@@ -1076,6 +1668,7 @@ ADMIN_HTML = """<!doctype html>
       <select id="modeSelect">
         <option value="4d">4D LiDAR (Unitree L1 + 3D ICP)</option>
         <option value="2d">2D LiDAR (RPLidar A2M8 + AMCL)</option>
+        <option value="vision">Mode 3: Vision D435 (Crowd Follow + 2D LiDAR)</option>
       </select>
       <button class="btn-out" onclick="logout()">Keluar</button>
     </div>
@@ -1097,6 +1690,60 @@ ADMIN_HTML = """<!doctype html>
       <button class="btn-purple" id="amclBtn" onclick="localize()">Reinitialize AMCL</button>
       <button class="btn-red" onclick="cancelMove()">Hentikan Robot</button>
       <button class="btn-dark-red" onclick="shutdown()">Shutdown Jetson</button>
+    </div>
+  </section>
+
+  <section class="panel" id="scenarioPanel">
+    <div class="status-line" style="color:var(--amber)">Skenario Uji Otomatis S1&ndash;S5 (Mode 2D / 4D)</div>
+    <div style="font-size:.78rem;color:var(--muted)">Robot otomatis menuju titik awal, lalu tiap segmen direkam oleh <code>run_experiment_logger.py</code> (metrik identik Bab 3). Data tersimpan terpisah di <code>~/ramabot_experiments/sesi_YYYYMMDD/</code> sehingga data skripsi lama tidak tertimpa. Tombol <b>Hentikan Robot</b> juga menghentikan skenario.</div>
+    <div class="scen-grid" id="scenGrid"></div>
+    <div class="scen-opts">
+      <label>Replikasi
+        <select id="scenReps">
+          <option value="1">1x (Demonstrasi)</option>
+          <option value="3">3x</option>
+          <option value="5">5x (Protokol Skripsi)</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="scenBag">Rekam rosbag2</label>
+      <button class="btn-red" id="scenStopBtn" onclick="stopScenario()">Hentikan Skenario</button>
+    </div>
+    <div id="scenStatus">Siap.</div>
+    <table class="scen-table">
+      <thead><tr><th>Segmen</th><th>Trial</th><th>Status</th><th>Waktu (s)</th><th>Jarak (m)</th><th>v (m/s)</th><th>Jerk</th><th>e_pos (cm)</th><th>e_yaw (&deg;)</th></tr></thead>
+      <tbody id="scenRows"><tr><td colspan="9" style="text-align:center;color:#64748b">Belum ada hasil pada sesi ini.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="panel" id="visionAdminPanel" style="display:none">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start">
+      <div>
+        <div class="status-line" style="color:var(--sky);margin-bottom:8px">Live HUD — D435 Crowd Tracking &amp; 2D LiDAR Shield</div>
+        <div style="background:#050811;border:1px solid var(--border);border-radius:10px;overflow:hidden;min-height:210px;display:grid;place-items:center">
+          <img id="visImgAdmin" alt="Menunggu stream /human_detection/debug_image/compressed..." style="width:100%;max-width:480px;display:block;color:var(--muted);font-size:.8rem">
+        </div>
+        <div class="actions" style="margin-top:10px">
+          <button class="btn-go" onclick="visAdminAct('enable_follow')">Aktifkan Gerak</button>
+          <button class="btn-amber" onclick="visAdminAct('pause_follow')">Jeda Gerak</button>
+          <button class="btn-blue" onclick="visAdminAct('lock_target')">Kunci / Ganti Target</button>
+          <button class="btn-teal" onclick="visAdminAct('reset_lock')">Reset &amp; Cari Baru</button>
+          <button class="btn-purple" onclick="visAdminAct('release_target')">Lepas (Standby)</button>
+        </div>
+      </div>
+      <div>
+        <div class="status-line" style="color:var(--green);margin-bottom:8px">Kalibrasi Jarak Aman Kamera &amp; 2D LiDAR (Real-Time)</div>
+        <div style="font-size:.78rem;color:var(--muted);margin-bottom:10px">Diukur dari pusat <code>base_footprint</code> (bumper depan fisik berada di <code>+0.285 m</code>).</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label style="font-size:.76rem;color:#cbd5e1">Jarak Aman Kamera (m)<input id="vpStandoff" type="number" step="0.05" min="0.80" max="2.50"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Rem Darurat Manusia (m)<input id="vpEstop" type="number" step="0.05" min="0.55" max="1.80"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Stop Rintangan LiDAR (m)<input id="vpObsStop" type="number" step="0.05" min="0.45" max="1.50"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Mulai Hindar LiDAR (m)<input id="vpObsSlow" type="number" step="0.05" min="0.70" max="2.40"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Kecepatan Maks (m/s)<input id="vpVmax" type="number" step="0.02" min="0.15" max="0.65"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Auto-Lepas Diam (dtk)<input id="vpIdle" type="number" step="0.5" min="0" max="60"></label>
+        </div>
+        <button class="btn-go" style="width:100%;margin-top:6px;padding:10px" onclick="saveVisionParams()">Terapkan &amp; Simpan Jarak Aman</button>
+        <div id="visAdminMeta" style="font-family:ui-monospace,monospace;font-size:.78rem;color:#cbd5e1;margin-top:10px;line-height:1.55"></div>
+      </div>
     </div>
   </section>
 
@@ -1133,7 +1780,31 @@ async function refresh(){
     document.getElementById('hudState').textContent=`${d.status.state} (${d.status.distance_remaining} m)`;
 
     const amclBtn=document.getElementById('amclBtn');
-    if(currentMode==='4d'){
+    const homeBtn=document.getElementById('homePoseBtn');
+    const isVis=currentMode==='vision';
+    document.getElementById('visionAdminPanel').style.display=isVis?'block':'none';
+    roomsEl.style.display=isVis?'none':'grid';
+    renderScenario(d,isVis);
+    homeBtn.disabled=isVis||Boolean(d.switching_mode);
+    if(isVis){
+      const v=d.vision||{};
+      document.getElementById('hudLocLabel').textContent='Persepsi D435';
+      document.getElementById('hudCov').textContent=v.fps?`${v.fps} FPS (${v.infer_ms||0}ms)`:'MENUNGGU D435';
+      amclBtn.disabled=true;
+      document.getElementById('visImgAdmin').src='/api/vision/frame.jpg?t='+Date.now();
+      document.getElementById('visAdminMeta').textContent=
+        `Event: ${v.event||'-'} | Idle: ${v.idle_s||0}s | Crowd: ${v.crowd||0} | `+
+        `LiDAR L:${v.lidar_l??'-'} C:${v.lidar_c??'-'} R:${v.lidar_r??'-'} m | D435 C:${v.clr_c??'-'} m`;
+      const vt=d.vision_tuning||{};
+      const mapInputs=[['vpStandoff','standoff_distance'],['vpEstop','emergency_stop_dist'],['vpObsStop','obs_stop_dist'],['vpObsSlow','obs_slow_dist'],['vpVmax','max_linear_vel'],['vpIdle','idle_release_timeout']];
+      for(const [elId,key] of mapInputs){
+        const el=document.getElementById(elId);
+        if(document.activeElement!==el&&vt[key]!==undefined&&el.dataset.loaded!=='1'){
+          el.value=vt[key];
+          el.dataset.loaded='1';
+        }
+      }
+    }else if(currentMode==='4d'){
       document.getElementById('hudLocLabel').textContent='Lokalisasi 4D';
       document.getElementById('hudCov').textContent=d.pose.valid?'3D ICP AKTIF':'MENUNGGU TF';
       amclBtn.disabled=true;
@@ -1186,12 +1857,70 @@ async function post(path,body={}){
   const d=await request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('notice').textContent=d.message||'';refresh();
 }
+function visAdminAct(action){post('/api/admin/vision_action',{action});}
+function saveVisionParams(){
+  for(const id of ['vpStandoff','vpEstop','vpObsStop','vpObsSlow','vpVmax','vpIdle']){document.getElementById(id).dataset.loaded='0';}
+  post('/api/admin/vision_params',{
+    standoff_distance:parseFloat(document.getElementById('vpStandoff').value),
+    emergency_stop_dist:parseFloat(document.getElementById('vpEstop').value),
+    obs_stop_dist:parseFloat(document.getElementById('vpObsStop').value),
+    obs_slow_dist:parseFloat(document.getElementById('vpObsSlow').value),
+    max_linear_vel:parseFloat(document.getElementById('vpVmax').value),
+    idle_release_timeout:parseFloat(document.getElementById('vpIdle').value),
+  });
+}
 function setHomePose(){post('/api/admin/set_home_pose');}
 function toggleLock(){post('/api/admin/toggle_lock',{locked:!locked});}
 function localize(){if(confirm('AMCL akan menyebar ulang partikel estimasi posisi. Lanjutkan?'))post('/api/admin/auto_localize',{go_home:false});}
 function navigate(room_id){post('/api/admin/navigate',{room_id});}
 function saveWaypoint(room_id,label){post('/api/admin/save_waypoint',{room_id,label});}
 function cancelMove(){post('/api/admin/cancel');}
+function renderScenario(d,isVis){
+  const panel=document.getElementById('scenarioPanel');
+  panel.style.display=isVis?'none':'block';
+  if(isVis)return;
+  const s=d.scenario||{},defs=d.scenario_defs||{};
+  const grid=document.getElementById('scenGrid');
+  if(grid.children.length===0){
+    for(const [code,label] of Object.entries(defs)){
+      const b=document.createElement('button');
+      b.className='btn-scen';b.dataset.code=code;
+      const parts=label.split(' \u00b7 ');
+      b.innerHTML='<b></b><span></span>';
+      b.querySelector('b').textContent=parts[0]||code;
+      b.querySelector('span').textContent=parts[1]||'';
+      b.addEventListener('click',()=>runScenario(code,label));
+      grid.append(b);
+    }
+  }
+  const busy=Boolean(s.active)||Boolean(d.switching_mode);
+  for(const b of grid.children){b.disabled=busy;}
+  document.getElementById('scenStopBtn').disabled=!s.active;
+  document.getElementById('scenStatus').textContent=s.active
+    ?`[${s.code}] Replikasi ${s.rep}/${s.reps} \u2014 ${s.phase}`
+    :`${s.phase||'Siap.'}  |  Folder sesi: ${s.session_dir||'-'}`;
+  const rows=document.getElementById('scenRows');
+  const res=(s.results||[]).slice().reverse();
+  if(res.length){
+    rows.innerHTML='';
+    for(const r of res){
+      const tr=document.createElement('tr');
+      const ok=r.status==='SUCCEEDED';
+      const cells=[r.scenario,r.trial,r.status,r.travel_time_s,r.path_length_m,r.avg_linear_vel_mps,r.rms_jerk_odom_mps3,
+        (Number(r.pos_error_m)*100).toFixed(1),r.yaw_err_deg];
+      cells.forEach((v,i)=>{const td=document.createElement('td');td.textContent=(v===undefined?'-':v);if(i===2)td.className=ok?'ok':'bad';tr.append(td);});
+      rows.append(tr);
+    }
+  }
+}
+function runScenario(code,label){
+  const reps=parseInt(document.getElementById('scenReps').value,10);
+  const bag=document.getElementById('scenBag').checked;
+  const modeTxt=modeSel.options[modeSel.selectedIndex].text;
+  if(!confirm(`Jalankan ${label} sebanyak ${reps}x pada ${modeTxt}?\nPastikan jalur aman dan E-STOP siaga.`))return;
+  post('/api/admin/run_scenario',{scenario:code,reps,record_bag:bag});
+}
+function stopScenario(){post('/api/admin/stop_scenario');}
 function shutdown(){if(confirm('Matikan daya NVIDIA Jetson Xavier NX sekarang?'))post('/api/admin/shutdown');}
 async function logout(){await request('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});location.href='/login';}
 refresh();setInterval(refresh,2000);
@@ -1224,7 +1953,7 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+                "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
             )
             if headers:
                 for key, value in headers.items():
@@ -1291,6 +2020,15 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                 if not ses:
                     return
                 self._json(ros_node.get_admin_snapshot(ses["username"]))
+            elif path == "/api/vision/frame.jpg":
+                ses = self._require_role({"operator", "admin"})
+                if not ses:
+                    return
+                jpg = ros_node.get_vision_jpeg()
+                if jpg:
+                    self._send(jpg, "image/jpeg", status=200)
+                else:
+                    self._send(b"", "text/plain", status=204)
             elif path in EXTENSION_GET_HANDLERS:
                 if not self._require_role({"admin"}):
                     return
@@ -1357,6 +2095,12 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     ok, message = ros_node.navigate_to_room(body.get("room_id", ""), source="CLIENT")
                 elif path == "/api/client/cancel":
                     ok, message = ros_node.cancel_navigation(source="CLIENT")
+                elif path == "/api/client/vision_action":
+                    ok, message = ros_node.execute_vision_action(str(body.get("action", "")), source="CLIENT")
+                elif path == "/api/admin/vision_action":
+                    ok, message = ros_node.execute_vision_action(str(body.get("action", "")), source="ADMIN")
+                elif path == "/api/admin/vision_params":
+                    ok, message = ros_node.update_vision_safety_params(body)
                 elif path == "/api/admin/switch_mode":
                     ok, message = ros_node.switch_navigation_mode(str(body.get("mode", "")).strip().lower())
                 elif path == "/api/admin/set_home_pose":
@@ -1373,6 +2117,12 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     ok, message = ros_node.cancel_navigation(source="ADMIN")
                 elif path == "/api/admin/shutdown":
                     ok, message = ros_node.shutdown_jetson()
+                elif path == "/api/admin/run_scenario":
+                    ok, message = ros_node.start_scenario(
+                        body.get("scenario", ""), body.get("reps", 1), bool(body.get("record_bag", False))
+                    )
+                elif path == "/api/admin/stop_scenario":
+                    ok, message = ros_node.stop_scenario()
                 else:
                     self._json({"ok": False, "message": "Rute tidak ditemukan."}, 404)
                     return
@@ -1393,7 +2143,7 @@ def main():
     parser.add_argument("--certfile", default=os.path.join(CERT_DIR, "cert.pem"), help="Sertifikat TLS")
     parser.add_argument("--keyfile", default=os.path.join(CERT_DIR, "key.pem"), help="Private key TLS")
     parser.add_argument("--auto-cert", action="store_true", help="Otomatis sinkronkan SAN sertifikat dengan IP DHCP aktif")
-    parser.add_argument("--mode", choices=("2d", "4d"), default=None, help="Override mode LiDAR awal (2d atau 4d)")
+    parser.add_argument("--mode", choices=("2d", "4d", "vision"), default=None, help="Override mode sensor awal (2d, 4d, atau vision)")
     parser.add_argument("--no-autostart-stack", action="store_true", help="Jalankan UI saja tanpa meluncurkan ROS bringup/Nav2")
     args, _ = parser.parse_known_args()
 

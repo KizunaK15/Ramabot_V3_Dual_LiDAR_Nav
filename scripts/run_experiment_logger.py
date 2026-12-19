@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import json
 import math
 import os
 import subprocess
@@ -112,12 +113,15 @@ class ExperimentLoggerNode(Node):
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         return float(t.x), float(t.y), yaw
 
-    def run_trial(self, sensor_cfg: str, scenario: str, trial_num: int, target_room: str, record_bag: bool):
-        with open(WAYPOINT_FILE, "r", encoding="utf-8") as f:
+    def run_trial(self, sensor_cfg: str, scenario: str, trial_num: int, target_room: str, record_bag: bool,
+                  out_dir: str = BASE_EXP_DIR, waypoint_file: str = WAYPOINT_FILE):
+        os.makedirs(os.path.join(out_dir, "results"), exist_ok=True)
+        os.makedirs(os.path.join(out_dir, "bags"), exist_ok=True)
+        with open(waypoint_file, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f)
         rooms = data.get("rooms", data)
         if target_room not in rooms:
-            raise RuntimeError(f"Waypoint '{target_room}' tidak ditemukan di {WAYPOINT_FILE}")
+            raise RuntimeError(f"Waypoint '{target_room}' tidak ditemukan di {waypoint_file}")
         wp = rooms[target_room]
 
         if not self.nav_client.wait_for_server(timeout_sec=20.0):
@@ -134,7 +138,7 @@ class ExperimentLoggerNode(Node):
 
         bag_proc = None
         bag_name = f"{sensor_cfg}_{scenario}_T{trial_num:02d}_{target_room}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        bag_path = os.path.join(BASE_EXP_DIR, "bags", bag_name)
+        bag_path = os.path.join(out_dir, "bags", bag_name)
 
         if record_bag:
             topics = [
@@ -220,8 +224,8 @@ class ExperimentLoggerNode(Node):
 
         scen_group = "S3" if scenario.startswith("S3") else scenario
         target_files = [
-            os.path.join(BASE_EXP_DIR, "results", f"hasil_navigasi_{sensor_cfg}_{scen_group}.csv"),
-            os.path.join(BASE_EXP_DIR, "results", f"hasil_navigasi_{sensor_cfg}_ALL.csv"),
+            os.path.join(out_dir, "results", f"hasil_navigasi_{sensor_cfg}_{scen_group}.csv"),
+            os.path.join(out_dir, "results", f"hasil_navigasi_{sensor_cfg}_ALL.csv"),
         ]
         header = [
             "timestamp", "sensor_config", "scenario", "trial", "target_room",
@@ -250,6 +254,9 @@ class ExperimentLoggerNode(Node):
             f"[SELESAI] Status={status_str} | Waktu={elapsed}s | Jarak={path_len}m | "
             f"ErrPos={pos_err}m | ErrYaw={yaw_err_deg}° | JerkOdom={rms_jerk_odom} | JerkCmd={rms_jerk_cmd} m/s³"
         )
+        # Baris ringkas yang dapat dibaca mesin (dipakai panel skenario Web Dashboard)
+        print("RESULT_JSON " + json.dumps(dict(zip(header, row_data)), ensure_ascii=False), flush=True)
+        return status_str
 
 
 def main():
@@ -259,12 +266,18 @@ def main():
     parser.add_argument("--trial", type=int, required=True, help="Nomor replikasi 1..5")
     parser.add_argument("--target", required=True, help="ID waypoint tujuan (R_MST_3_03..R_MST_3_06 / Home)")
     parser.add_argument("--no-bag", action="store_true", help="Nonaktifkan perekaman rosbag2")
+    parser.add_argument("--out-dir", default=BASE_EXP_DIR,
+                        help="Folder sesi keluaran (results/ & bags/). Default: ~/ramabot_experiments")
+    parser.add_argument("--waypoints", default=WAYPOINT_FILE,
+                        help="Berkas YAML waypoint (waypoints_2d.yaml / waypoints_4d.yaml)")
     args = parser.parse_args()
 
     rclpy.init()
     node = ExperimentLoggerNode()
     try:
-        node.run_trial(args.sensor, args.scenario, args.trial, args.target, not args.no_bag)
+        node.run_trial(args.sensor, args.scenario, args.trial, args.target, not args.no_bag,
+                       out_dir=os.path.expanduser(args.out_dir),
+                       waypoint_file=os.path.expanduser(args.waypoints))
     finally:
         node.destroy_node()
         if rclpy.ok():

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# uji — Runner CLI skenario navigasi S1-S5 RAMABOT V3 (Mode 2D / 4D)
+# Pembaruan 19-12-2026:
+#   * Data rerun disimpan ke folder sesi terpisah (default ~/ramabot_experiments/sesi_YYYYMMDD)
+#     sehingga CSV/rosbag kampanye skripsi lama di ~/ramabot_experiments/results tidak tertimpa.
+#   * Waypoint dibaca langsung dari waypoints_2d.yaml / waypoints_4d.yaml (tanpa menimpa classrooms_waypoints.yaml).
+#   * Robot otomatis menuju titik awal sebelum Trial pertama.
+#   * S5 berangkat dari R_MST_3_06 pada kedua mode (rute dinamis setara).
+#   * Snapshot konfigurasi Nav2 + komit Git disimpan per sesi untuk ketertelusuran.
+set -eo pipefail
+
+usage() {
+    echo "Format: uji <S1|S2|S3|S4|S5> [JUMLAH_ULANG] [--no-bag] [--pause] [--from=N] [--out=DIR]"
+    echo "Contoh: uji S1                 (5x replikasi S1, data ke ~/ramabot_experiments/sesi_YYYYMMDD)"
+    echo "        uji S3 --no-bag        (5x replikasi S3 tanpa rosbag2)"
+    echo "        uji S2 3 --pause       (3x replikasi S2, jeda tiap tiba untuk ukur fisik)"
+    echo "        uji S5 --out=~/ramabot_experiments/rerun_s5_4d"
+}
+
+if [[ $# -lt 1 ]]; then
+    usage
+    exit 1
+fi
+
+SCEN="${1^^}"
+shift
+
+START_TRIAL=1
+REPEATS=5
+NO_BAG=""
+PAUSE_MODE=false
+OUT_DIR="$HOME/ramabot_experiments/sesi_$(date +%Y%m%d)"
+
+for arg in "$@"; do
+    case "$arg" in
+        --no-bag) NO_BAG="--no-bag" ;;
+        --pause)  PAUSE_MODE=true ;;
+        --from=*) START_TRIAL="${arg#*=}" ;;
+        --out=*)  OUT_DIR="${arg#*=}"; OUT_DIR="${OUT_DIR/#\~/$HOME}" ;;
+        [1-9]|[1-9][0-9]) REPEATS="$arg" ;;
+        *)
+            echo "[ERROR] Argumen tidak dikenal: $arg"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+source /opt/ros/humble/setup.bash
+source ~/rama_nav_ws/install/setup.bash
+
+# 1. Deteksi mode sensor aktif
+ACTIVE_NODES=$(ros2 node list --no-daemon 2>/dev/null || true)
+if pgrep -f "unitree_lidar_ros2_node" >/dev/null || echo "$ACTIVE_NODES" | grep -q "unitree_lidar_ros2_node"; then
+    SENSOR="UNITREE_L1"
+    WP_FILE="$HOME/ramabot_waypoints/waypoints_4d.yaml"
+elif pgrep -f "sllidar_node" >/dev/null || echo "$ACTIVE_NODES" | grep -q "sllidar_node"; then
+    SENSOR="RPLIDAR_A2M8"
+    WP_FILE="$HOME/ramabot_waypoints/waypoints_2d.yaml"
+else
+    echo "[ERROR] Sensor LiDAR tidak terdeteksi aktif."
+    echo "        Status service: $(systemctl is-active rama-navigation.service 2>/dev/null || echo unknown)"
+    exit 1
+fi
+
+# 2. Definisi titik awal skenario
+case "$SCEN" in
+    S1|S2|S3|S4) START_WP="Home" ;;
+    S5)          START_WP="R_MST_3_06" ;;
+    *)
+        echo "[ERROR] Kode skenario harus S1, S2, S3, S4, atau S5"
+        exit 1
+        ;;
+esac
+
+mkdir -p "$OUT_DIR/results" "$OUT_DIR/bags" "$OUT_DIR/config_snapshot"
+
+# 3. Snapshot konfigurasi untuk ketertelusuran data
+PKG_SHARE="$(ros2 pkg prefix rama_navigation 2>/dev/null)/share/rama_navigation"
+cp -f "$PKG_SHARE/config/nav2_params.yaml" "$PKG_SHARE/config/nav2_params_3d.yaml" "$OUT_DIR/config_snapshot/" 2>/dev/null || true
+cp -f "$WP_FILE" "$OUT_DIR/config_snapshot/" 2>/dev/null || true
+{
+    git -C ~/rama_nav_ws/src/rama_navigation rev-parse --short HEAD 2>/dev/null || echo "-"
+    date '+%Y-%m-%d %H:%M:%S'
+} > "$OUT_DIR/config_snapshot/git_commit.txt"
+
+# Mengirim robot ke waypoint tanpa dicatat sebagai trial
+return_to_start() {
+    local wp_name="$1"
+    echo "[RETURN] Menuju titik awal [$wp_name] (tidak direkam)..."
+    python3 - "$wp_name" "$WP_FILE" <<'PY'
+import sys, yaml, rclpy
+from rclpy.node import Node
+from rclpy.action import ActionClient
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import NavigateToPose
+from action_msgs.msg import GoalStatus
+
+wp_name, wp_file = sys.argv[1], sys.argv[2]
+with open(wp_file, "r") as f:
+    data = yaml.safe_load(f)
+wp = data.get("rooms", data)[wp_name]
+
+rclpy.init()
+node = Node("auto_return_helper")
+client = ActionClient(node, NavigateToPose, "navigate_to_pose")
+if not client.wait_for_server(timeout_sec=15.0):
+    print("[RETURN] Action server navigate_to_pose tidak aktif.")
+    sys.exit(2)
+
+goal = NavigateToPose.Goal()
+goal.pose = PoseStamped()
+goal.pose.header.frame_id = "map"
+goal.pose.header.stamp = node.get_clock().now().to_msg()
+goal.pose.pose.position.x = float(wp["x"])
+goal.pose.pose.position.y = float(wp["y"])
+goal.pose.pose.orientation.z = float(wp["qz"])
+goal.pose.pose.orientation.w = float(wp["qw"])
+
+fut = client.send_goal_async(goal)
+rclpy.spin_until_future_complete(node, fut)
+gh = fut.result()
+code = 1
+if gh and gh.accepted:
+    res_fut = gh.get_result_async()
+    rclpy.spin_until_future_complete(node, res_fut)
+    code = 0 if res_fut.result().status == GoalStatus.STATUS_SUCCEEDED else 1
+node.destroy_node()
+rclpy.shutdown()
+sys.exit(code)
+PY
+}
+
+run_leg() {
+    local leg_code="$1"
+    local trial_num="$2"
+    local target_wp="$3"
+    ros2 run rama_navigation run_experiment_logger.py \
+        --sensor "$SENSOR" \
+        --scenario "$leg_code" \
+        --trial "$trial_num" \
+        --target "$target_wp" \
+        --out-dir "$OUT_DIR" \
+        --waypoints "$WP_FILE" \
+        $NO_BAG
+}
+
+echo "============================================================"
+echo "[MULAI BATCH] Sensor=$SENSOR | Skenario=$SCEN | Replikasi $START_TRIAL..$REPEATS"
+echo "[SESI DATA ] $OUT_DIR"
+echo "============================================================"
+
+return_to_start "$START_WP" || { echo "[ERROR] Gagal mencapai titik awal $START_WP."; exit 1; }
+echo "[STABILISASI] Menunggu 3 detik..."
+sleep 3
+
+for (( T=START_TRIAL; T<=REPEATS; T++ )); do
+    echo ""
+    echo ">>> [$SCEN — REPLIKASI $T / $REPEATS] <<<"
+
+    case "$SCEN" in
+        S1) run_leg "S1" "$T" "R_MST_3_03" ;;
+        S2) run_leg "S2" "$T" "R_MST_3_04" ;;
+        S3)
+            run_leg "S3_1" "$T" "R_MST_3_03"
+            sleep 2
+            run_leg "S3_2" "$T" "R_MST_3_05"
+            sleep 2
+            run_leg "S3_3" "$T" "R_MST_3_06"
+            ;;
+        S4) run_leg "S4" "$T" "R_MST_3_06" ;;
+        S5) run_leg "S5" "$T" "R_MST_3_04" ;;
+    esac
+
+    if [[ "$PAUSE_MODE" == true ]]; then
+        read -r -p "[PAUSE] Ukur galat fisik jika perlu, lalu tekan [ENTER] untuk lanjut..."
+    fi
+
+    if (( T < REPEATS )); then
+        return_to_start "$START_WP" || { echo "[ERROR] Gagal kembali ke $START_WP, batch dihentikan."; exit 1; }
+        echo "[STABILISASI] Menunggu 3 detik agar lokalisasi & IMU stabil sebelum Trial $((T+1))..."
+        sleep 3
+    fi
+done
+
+echo ""
+echo "============================================================"
+echo "[SELESAI] Replikasi $SCEN ($SENSOR) tercatat."
+echo "File hasil: $OUT_DIR/results/hasil_navigasi_${SENSOR}_${SCEN}.csv"
+echo "============================================================"
