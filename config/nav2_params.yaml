@@ -4,8 +4,8 @@ amcl:
     set_initial_pose: true
     always_reset_initial_pose: true
     initial_pose:
-      x: 0.873
-      y: -2.931
+      x: 0.619
+      y: -3.093
       z: 0.0
       yaw: 1.6114
     alpha1: 0.2

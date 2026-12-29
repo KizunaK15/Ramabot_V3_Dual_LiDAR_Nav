@@ -71,7 +71,7 @@ def generate_launch_description():
         output="screen",
         parameters=[{
             "body_min_x": -0.38,
-            "body_max_x": 0.30,
+            "body_max_x": 0.36,
             "body_half_y": 0.28,
             "body_max_z": 1.66,
             "ground_z_min": LaunchConfiguration("ground_z_min"),

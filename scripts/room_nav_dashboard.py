@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated dual-role, dual-LiDAR (2D/4D) local dashboard for RAMABOT V3.
+"""Authenticated dual-role, dual-LiDAR (2D/4D) local dashboard for RAMABOT 3.0.
 
 This dashboard is an operational interface, not a medical device or safety system.
 """
@@ -8,6 +8,7 @@ import atexit
 import getpass
 import hashlib
 import hmac
+import base64
 import json
 import math
 import os
@@ -35,11 +36,14 @@ from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from sensor_msgs.msg import CompressedImage
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage, LaserScan, PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import Empty, SetBool, Trigger
 import tf2_ros
 import yaml
+
+from rama_vision_follow.vision_eval_control import build_vision_eval_command
 
 WAYPOINT_DIR = os.path.expanduser("~/ramabot_waypoints")
 STATE_FILE = os.path.join(WAYPOINT_DIR, "dashboard_state.json")
@@ -79,7 +83,7 @@ MODE_CONFIGS = {
         "nav2_launch": "nav2_launch.py",
     },
     "vision": {
-        "label": "Mode 3: Vision D435 (Crowd Follow + 2D LiDAR)",
+        "label": "Vision D435 (Human Following)",
         "short": "Vision D435",
         "map_reference": "d435_crowd_follow",
         "waypoint_file": os.path.join(WAYPOINT_DIR, "waypoints_2d.yaml"),
@@ -311,6 +315,15 @@ class RoomNavNode(Node):
         self.detector_param_cli = self.create_client(SetParameters, "/crowd_detector/set_parameters")
         self.lock = threading.RLock()
         self.vision_cv = threading.Condition(self.lock)
+        self._vision_eval_proc = None
+        self._vision_eval_test = None
+        self._vision_eval_trial = None
+        self._vision_eval_started_at = None
+        self._vision_eval_finished_at = None
+        self._vision_eval_out_dir = "-"
+        self._vision_eval_last_line = ""
+        self._vision_eval_last_exit_code = None
+        self._vision_eval_last_error = ""
         self.vision_stats = {}
         self._vision_jpeg = None
         self._vision_jpeg_ts = 0.0
@@ -334,6 +347,16 @@ class RoomNavNode(Node):
         self._stack_generation = 0
         self._bringup_proc = None
         self._nav2_proc = None
+        self._sensor_seen = {"2d": 0.0, "4d": 0.0}
+        self._sensor_subs = [
+            self.create_subscription(
+                msg_type, topic, lambda _msg, m=mode: self._sensor_seen.__setitem__(m, time.monotonic()),
+                qos_profile_sensor_data, raw=True,
+            )
+            for mode, msg_type, topic in (
+                ("2d", LaserScan, "/scan"), ("4d", PointCloud2, "/unilidar/cloud_filtered"),
+            )
+        ]
         self._health_cache = (0.0, {"ram": "-", "temp": "-", "ips": _detect_local_ipv4s()})
         self.nav_status = {
             "state": "IDLE",
@@ -442,11 +465,12 @@ class RoomNavNode(Node):
                 fps = data.get("fps", 0.0)
                 dist = float(data.get("dist", 0.0)) if "dist" in data else 0.0
                 lc = data.get("lidar_c", data.get("clr_c", "-"))
+                lc_label = "LiDAR Depan" if "lidar_c" in data else "Jarak Depan"
                 self.nav_status.update({
                     "state": f"{st} / {mot}",
                     "target_room": f"ID #{tid} (Crowd: {crowd})" if tid > 0 else f"Standby (Crowd: {crowd})",
                     "distance_remaining": round(dist, 2),
-                    "message": f"Vision D435 {fps} FPS · Target={st} (ID #{tid}) · Gerak={mot} · LiDAR Depan={lc} m",
+                    "message": f"Vision D435 {fps} FPS · Target={st} (ID #{tid}) · Gerak={mot} · {lc_label}={lc} m",
                 })
 
     def _vision_img_cb(self, msg):
@@ -492,7 +516,7 @@ class RoomNavNode(Node):
             if source == "CLIENT" and self.client_locked:
                 return False, "Panel operator sedang dikunci oleh Administrator."
             if self.active_mode != "vision":
-                return False, "Aktifkan Mode 3 (Vision D435) terlebih dahulu."
+                return False, "Aktifkan mode Vision D435 terlebih dahulu."
             if self.switching_mode:
                 return False, "Sistem sedang menyalakan stack Vision D435, mohon tunggu."
 
@@ -561,10 +585,10 @@ class RoomNavNode(Node):
             self._call_client_sync(self.detector_param_cli, req_d)
             applied_live = (res_f is not None)
 
-        suffix = "dan langsung diterapkan real-time!" if applied_live else "(tersimpan permanen untuk saat Mode 3 aktif)."
+        suffix = "dan langsung diterapkan real-time!" if applied_live else "(tersimpan permanen untuk saat mode Vision aktif)."
         return True, (
             f"Jarak aman disimpan (Kamera={new_cfg['standoff_distance']}m, "
-            f"LiDAR Stop={new_cfg['obs_stop_dist']}m, Slow={new_cfg['obs_slow_dist']}m) {suffix}"
+            f"Stop Rintangan={new_cfg['obs_stop_dist']}m, Slow={new_cfg['obs_slow_dist']}m) {suffix}"
         )
 
     def _load_waypoints_for_mode(self, mode):
@@ -623,21 +647,28 @@ class RoomNavNode(Node):
 
     @staticmethod
     def _terminate_proc_group(proc, name, logger):
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        try:
-            pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            return
+
+        # Popen memakai start_new_session, jadi pgid == pid. Yang diperiksa seluruh grup:
+        # node anak bisa tetap memegang port serial walau induk ros2 launch sudah mati.
+        def group_alive():
+            proc.poll()
+            try:
+                os.killpg(proc.pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+
         for sig, wait_sec in ((signal.SIGINT, 6.0), (signal.SIGTERM, 2.5), (signal.SIGKILL, 1.0)):
-            if proc.poll() is not None:
+            if not group_alive():
                 break
             try:
-                os.killpg(pgid, sig)
+                os.killpg(proc.pid, sig)
             except ProcessLookupError:
                 break
             deadline = time.monotonic() + wait_sec
-            while proc.poll() is None and time.monotonic() < deadline:
+            while group_alive() and time.monotonic() < deadline:
                 time.sleep(0.15)
         logger.info(f"Proses {name} (PID {proc.pid}) dihentikan.")
 
@@ -652,12 +683,44 @@ class RoomNavNode(Node):
         self._terminate_proc_group(nav2_proc, "nav2_stack", self.get_logger())
         self._terminate_proc_group(bringup_proc, "robot_bringup", self.get_logger())
 
+    def _wait_bringup_ready(self, proc, mode, gen, timeout_sec=20.0):
+        """Kembalikan None bila sensor dan odometri mengalir, selain itu alasan gagal."""
+        started = time.monotonic()
+        while time.monotonic() - started < timeout_sec:
+            with self.lock:
+                if self._stack_generation != gen:
+                    return "dibatalkan"
+            if proc.poll() is not None:
+                return f"program sensor berhenti (kode {proc.returncode})"
+            has_sensor = self._sensor_seen[mode] > started
+            has_odom = self.tf_buffer.can_transform("odom", "base_footprint", rclpy.time.Time())
+            if has_sensor and has_odom:
+                return None
+            time.sleep(0.25)
+        missing = [n for n, ok in (("LiDAR", has_sensor), ("odometri M5Stack", has_odom)) if not ok]
+        return f"data {' dan '.join(missing)} tidak masuk dalam {timeout_sec:.0f} dtk"
+
+    def _stack_problem(self):
+        with self.lock:
+            mode, bringup, nav2 = self.active_mode, self._bringup_proc, self._nav2_proc
+        if mode not in self._sensor_seen:
+            return None
+        if bringup is None or bringup.poll() is not None:
+            return f"Program sensor {mode.upper()} tidak berjalan. Pindah ke mode lain, lalu kembali."
+        if nav2 is None or nav2.poll() is not None:
+            return "Nav2 tidak berjalan. Pindah ke mode lain, lalu kembali."
+        if time.monotonic() - self._sensor_seen[mode] > 3.0:
+            return f"Data LiDAR {mode.upper()} terhenti. Periksa kabel, lalu pindah ke mode lain dan kembali."
+        return None
+
     def switch_navigation_mode(self, new_mode):
         if new_mode not in MODE_CONFIGS:
             return False, "Mode sensor tidak dikenal (pilih 2d, 4d, atau vision)."
         with self.lock:
             if self.switching_mode:
                 return False, "Proses pergantian mode sedang berjalan, mohon tunggu."
+            if self._vision_eval_running_locked():
+                return False, "Hentikan logger evaluasi Vision sebelum mengganti mode sensor."
             if self.localizing_active or self.goal_pending or self.active_goal_handle or self.scenario_active:
                 return False, "Hentikan navigasi aktif terlebih dahulu sebelum mengganti mode sensor."
             self.switching_mode = True
@@ -683,12 +746,18 @@ class RoomNavNode(Node):
         try:
             self.stop_navigation_stack()
             time.sleep(1.0)  # Jeda agar port serial USB dilepas kernel sepenuhnya
+            self.tf_buffer.clear()  # TF mode lama jangan dianggap odometri mode baru
             with self.lock:
                 self._stack_generation += 1
                 gen = self._stack_generation
 
             if mode == "vision":
-                vis_cmd = ["ros2", "launch", cfg["vision_pkg"], cfg["vision_launch"]]
+                vis_cmd = [
+                    "bash",
+                    "-c",
+                    "source /home/jetson/ros2_ws/install/setup.bash && "
+                    f"exec ros2 launch {cfg['vision_pkg']} {cfg['vision_launch']}",
+                ]
                 self.get_logger().info(f"Menjalankan Mode 3 Vision: {' '.join(vis_cmd)}")
                 v_proc = subprocess.Popen(vis_cmd, start_new_session=True)
                 time.sleep(2.5)
@@ -711,18 +780,26 @@ class RoomNavNode(Node):
             bringup_cmd = ["ros2", "launch", "rama_navigation", cfg["bringup_launch"]]
             nav2_cmd = ["ros2", "launch", "rama_navigation", cfg["nav2_launch"]]
 
-            self.get_logger().info(f"Menjalankan bringup: {' '.join(bringup_cmd)}")
-            b_proc = subprocess.Popen(bringup_cmd, start_new_session=True)
-            with self.lock:
-                if self._stack_generation != gen:
-                    self._terminate_proc_group(b_proc, "robot_bringup", self.get_logger())
-                    return
-                self._bringup_proc = b_proc
+            for attempt in (1, 2):
+                self.get_logger().info(f"Menjalankan bringup ({attempt}/2): {' '.join(bringup_cmd)}")
+                b_proc = subprocess.Popen(bringup_cmd, start_new_session=True)
+                with self.lock:
+                    if self._stack_generation != gen:
+                        self._terminate_proc_group(b_proc, "robot_bringup", self.get_logger())
+                        return
+                    self._bringup_proc = b_proc
 
-            time.sleep(4.0)
-            with self.lock:
-                if self._stack_generation != gen:
-                    return
+                problem = self._wait_bringup_ready(b_proc, mode, gen)
+                with self.lock:
+                    if self._stack_generation != gen:
+                        return
+                if problem is None:
+                    break
+                self.get_logger().error(f"Bringup {mode.upper()} gagal ({attempt}/2): {problem}")
+                self._terminate_proc_group(b_proc, "robot_bringup", self.get_logger())
+                time.sleep(1.0)
+            else:
+                raise RuntimeError(problem)
 
             self.get_logger().info(f"Menjalankan Nav2: {' '.join(nav2_cmd)}")
             n_proc = subprocess.Popen(nav2_cmd, start_new_session=True)
@@ -797,6 +874,9 @@ class RoomNavNode(Node):
                             self.nav_status["message"] = f"{MODE_CONFIGS[mode]['label']} siap — {msg}"
                 return
             time.sleep(0.5)
+        with self.lock:
+            if self._stack_generation == generation and self.nav_status["state"] == "IDLE":
+                self.nav_status["message"] = "Pose Home belum terpasang. Tekan Set Initial Pose (Home)."
 
     def get_jetson_health(self):
         now = time.monotonic()
@@ -872,6 +952,7 @@ class RoomNavNode(Node):
             mode = self.active_mode
             switching = self.switching_mode
             scenario = json.loads(json.dumps(self.scenario_status))
+            vision_eval = self._vision_eval_snapshot_locked()
         return {
             "user": username,
             "hostname": f"{socket.gethostname()}.local",
@@ -888,7 +969,207 @@ class RoomNavNode(Node):
             "vision_tuning": dict(self.vision_tuning),
             "scenario": scenario,
             "scenario_defs": {k: v["label"] for k, v in SCENARIO_DEFS.items()},
+            "vision_eval": vision_eval,
         }
+
+    def _vision_eval_running_locked(self):
+        return (
+            self._vision_eval_proc is not None
+            and self._vision_eval_proc.poll() is None
+        )
+
+    def _vision_eval_snapshot_locked(self):
+        proc = self._vision_eval_proc
+        active = self._vision_eval_running_locked()
+        now = time.monotonic()
+        if proc is not None and not active and self._vision_eval_last_exit_code is None:
+            self._vision_eval_last_exit_code = proc.poll()
+            self._vision_eval_finished_at = now
+            if self._vision_eval_last_exit_code:
+                self._vision_eval_last_error = (
+                    "vision_eval_logger keluar dengan kode {}.".format(
+                        self._vision_eval_last_exit_code
+                    )
+                )
+        elapsed = 0.0
+        if self._vision_eval_started_at is not None:
+            end = now if active else (self._vision_eval_finished_at or now)
+            elapsed = max(0.0, end - self._vision_eval_started_at)
+        return {
+            "active": active,
+            "test": self._vision_eval_test or "-",
+            "trial": self._vision_eval_trial or "-",
+            "pid": proc.pid if proc is not None else None,
+            "elapsed_s": round(elapsed, 1),
+            "out_dir": self._vision_eval_out_dir,
+            "last_line": self._vision_eval_last_line,
+            "last_exit_code": self._vision_eval_last_exit_code,
+            "last_error": self._vision_eval_last_error,
+        }
+
+    def _read_vision_eval_output(self, proc):
+        if proc.stdout is None:
+            return
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip()
+                if not line:
+                    continue
+                with self.lock:
+                    if self._vision_eval_proc is not proc:
+                        continue
+                    self._vision_eval_last_line = line[-500:]
+                    if line.startswith("Output:"):
+                        self._vision_eval_out_dir = line.partition(":")[2].strip()
+        except OSError as exc:
+            with self.lock:
+                if self._vision_eval_proc is proc:
+                    self._vision_eval_last_error = (
+                        "Gagal membaca output logger: {}".format(exc)
+                    )
+        finally:
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with self.lock:
+                if self._vision_eval_proc is proc:
+                    self._vision_eval_snapshot_locked()
+
+    def start_vision_eval_logger(self, payload):
+        try:
+            command = build_vision_eval_command(payload)
+        except ValueError as exc:
+            return False, str(exc)
+
+        with self.lock:
+            if self.active_mode != "vision":
+                return False, "Logger evaluasi hanya dapat dijalankan pada Mode Vision."
+            if self.switching_mode:
+                return False, "Tunggu sampai proses pergantian mode selesai."
+            if self.scenario_active:
+                return False, "Hentikan skenario S1-S5 sebelum memulai logger."
+            if self._vision_eval_running_locked():
+                return False, "Logger evaluasi Vision sudah berjalan."
+
+            self._vision_eval_test = payload["test"]
+            self._vision_eval_trial = payload["trial"]
+            self._vision_eval_started_at = None
+            self._vision_eval_finished_at = None
+            self._vision_eval_out_dir = os.path.join(
+                os.path.expanduser("~"),
+                "ramabot_experiments",
+                "sesi_{}".format(time.strftime("%Y%m%d")),
+                "vision_eval",
+            )
+            self._vision_eval_last_line = ""
+            self._vision_eval_last_exit_code = None
+            self._vision_eval_last_error = ""
+            popen_options = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+                "env": os.environ.copy(),
+            }
+            popen_options["env"]["PYTHONUNBUFFERED"] = "1"
+            if os.name == "nt":
+                popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_options["start_new_session"] = True
+            try:
+                proc = subprocess.Popen(command, **popen_options)
+            except OSError as exc:
+                self._vision_eval_last_exit_code = None
+                self._vision_eval_last_error = str(exc)
+                return False, "Gagal menjalankan vision_eval_logger: {}".format(exc)
+
+            self._vision_eval_proc = proc
+            self._vision_eval_started_at = time.monotonic()
+            threading.Thread(
+                target=self._read_vision_eval_output,
+                args=(proc,),
+                name="vision-eval-output",
+                daemon=True,
+            ).start()
+        return True, "Perekaman {} dimulai.".format(payload["test"].upper())
+
+    def send_vision_eval_event(self, key):
+        if not isinstance(key, str) or key.lower() not in {"o", "e", "s", "r"}:
+            return False, "Event harus o, e, s, atau r."
+        with self.lock:
+            proc = self._vision_eval_proc
+            if not self._vision_eval_running_locked():
+                return False, "Tidak ada logger evaluasi yang berjalan."
+            if self._vision_eval_test != "uji2":
+                return False, "Penanda event hanya tersedia saat Uji 2 aktif."
+            if proc.stdin is None or proc.stdin.closed:
+                return False, "Saluran event logger sudah ditutup."
+            try:
+                proc.stdin.write(key.lower())
+                proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self._vision_eval_last_error = (
+                    "Gagal mengirim event Uji 2: {}".format(exc)
+                )
+                return False, self._vision_eval_last_error
+        return True, "Penanda {} dikirim.".format(key.upper())
+
+    def stop_vision_eval_logger(self):
+        with self.lock:
+            proc = self._vision_eval_proc
+            if proc is None or proc.poll() is not None:
+                self._vision_eval_snapshot_locked()
+                return False, "Tidak ada logger evaluasi yang berjalan."
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGINT)
+            else:
+                proc.send_signal(signal.SIGINT)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            with self.lock:
+                self._vision_eval_last_error = (
+                    "Gagal mengirim SIGINT ke logger: {}".format(exc)
+                )
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix":
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.send_signal(signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                with self.lock:
+                    self._vision_eval_last_error = (
+                        "Gagal mengirim SIGTERM ke logger: {}".format(exc)
+                    )
+                return False, self._vision_eval_last_error
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired as exc:
+                with self.lock:
+                    self._vision_eval_last_error = (
+                        "Logger tidak berhenti setelah SIGINT/SIGTERM: {}".format(exc)
+                    )
+                return False, self._vision_eval_last_error
+
+        with self.lock:
+            self._vision_eval_snapshot_locked()
+        return True, "Logger dihentikan; data dan ringkasan sudah disimpan."
 
     def set_client_lock(self, locked):
         with self.lock:
@@ -1004,6 +1285,9 @@ class RoomNavNode(Node):
     def navigate_to_room(self, room_id, source="ADMIN"):
         if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id):
             return False, "ID tujuan tidak valid."
+        problem = None if self.switching_mode else self._stack_problem()
+        if problem:
+            return False, problem
         with self.lock:
             if self.switching_mode:
                 return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
@@ -1122,6 +1406,9 @@ class RoomNavNode(Node):
             return False, "Jumlah replikasi tidak valid."
         if not 1 <= reps <= 10:
             return False, "Jumlah replikasi harus 1-10."
+        problem = None if self.switching_mode else self._stack_problem()
+        if problem:
+            return False, problem
         spec = SCENARIO_DEFS[code]
         with self.lock:
             mode = self.active_mode
@@ -1131,6 +1418,8 @@ class RoomNavNode(Node):
                 return False, "Sistem sedang beralih mode sensor, tunggu beberapa detik."
             if self.scenario_active or self.localizing_active or self.goal_pending or self.active_goal_handle:
                 return False, "Robot sedang menjalankan tugas aktif."
+            if self._vision_eval_running_locked():
+                return False, "Hentikan logger evaluasi Vision sebelum menjalankan skenario."
             needed = [spec["start"]] + [target for _, target in spec["legs"]]
             for room_id in needed:
                 if not self.waypoints.get(room_id, {}).get("calibrated", False):
@@ -1369,6 +1658,7 @@ class RoomNavNode(Node):
         return True, "Perintah henti skenario dikirim (goal Nav2 dibatalkan, roda dihentikan)."
 
     def shutdown_jetson(self):
+        self.stop_vision_eval_logger()
         self.cancel_navigation(source="ADMIN")
         self.stop_navigation_stack()
         with self.lock:
@@ -1385,19 +1675,24 @@ class RoomNavNode(Node):
         return True, "Shutdown dimulai. Tunggu LED board mati total sebelum memutus daya."
 
 
+POLINES_LOGO_PNG = base64.b64decode(
+    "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"
+)
+
 LOGIN_HTML = """<!doctype html>
 <html lang="id">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RAMABOT V3 — Autentikasi Sistem</title>
+<link rel="icon" type="image/png" href="/assets/polines-logo.png">
+<title>RAMABOT 3.0 — Autentikasi Sistem</title>
 <style>
   :root{--bg:#0b1120;--card:#111827;--border:#1f2937;--accent:#0284c7;--accent-hover:#0369a1;--text:#f8fafc;--muted:#94a3b8;--danger:#f87171}
   *{box-sizing:border-box}
   body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at top,#172554 0%,var(--bg) 55%);color:var(--text);margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}
   main{width:100%;max-width:410px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;box-shadow:0 20px 45px rgba(0,0,0,.45)}
   .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}
-  .logo{width:42px;height:42px;border-radius:10px;background:linear-gradient(135deg,#0ea5e9,#0369a1);display:grid;place-items:center;font-weight:800;font-size:1.1rem;letter-spacing:.5px}
+  .logo-img{width:52px;height:52px;object-fit:contain;flex-shrink:0;filter:drop-shadow(0 2px 6px rgba(0,0,0,.35))}
   h1{font-size:1.25rem;margin:0}
   .subtitle{font-size:.82rem;color:var(--muted);margin:2px 0 0}
   label{display:block;font-size:.82rem;font-weight:600;color:#cbd5e1;margin:14px 0 6px}
@@ -1414,9 +1709,9 @@ LOGIN_HTML = """<!doctype html>
 <body>
 <main>
   <div class="brand">
-    <div class="logo">R3</div>
+    <img class="logo-img" src="/assets/polines-logo.png" alt="Politeknik Negeri Semarang">
     <div>
-      <h1>RAMABOT V3</h1>
+      <h1>RAMABOT 3.0</h1>
       <p class="subtitle">Autonomous Medical Assistant Navigation</p>
     </div>
   </div>
@@ -1454,14 +1749,18 @@ CLIENT_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RAMABOT V3 — Panel Layanan Ruangan</title>
+<link rel="icon" type="image/png" href="/assets/polines-logo.png">
+<title>RAMABOT 3.0 — Panel Layanan Ruangan</title>
 <style>
   :root{--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--primary:#0284c7;--primary-dark:#0369a1;--amber:#d97706;--danger:#dc2626;--ok:#059669;--text:#0f172a;--muted:#64748b}
   *{box-sizing:border-box}
   body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px}
   main{max-width:820px;margin:auto}
-  header{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
-  .title-group h1{font-size:1.15rem;margin:0;color:var(--primary-dark)}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+  .brand-wrap{display:flex;align-items:center;gap:12px;min-width:0;flex:1 1 240px}
+  .logo-img{width:44px;height:44px;object-fit:contain;flex-shrink:0}
+  .title-group{min-width:0}
+  .title-group h1{font-size:1.12rem;margin:0;color:var(--primary-dark);line-height:1.25}
   .title-group small{color:var(--muted);font-size:.8rem}
   .mode-tag{display:inline-block;background:#e0f2fe;color:#0369a1;font-weight:700;font-size:.75rem;padding:2px 8px;border-radius:6px;margin-left:6px}
   .btn-out{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;padding:9px 14px;border-radius:9px;font-weight:600;cursor:pointer}
@@ -1492,9 +1791,12 @@ CLIENT_HTML = """<!doctype html>
 <body>
 <main>
   <header>
-    <div class="title-group">
-      <h1>RAMABOT V3 — Panel Layanan Ruangan <span class="mode-tag" id="modeBadge">4D LiDAR</span></h1>
-      <small>Antarmuka operasional pengantaran · Bukan alat diagnosis medis</small>
+    <div class="brand-wrap">
+      <img class="logo-img" src="/assets/polines-logo.png" alt="Politeknik Negeri Semarang">
+      <div class="title-group">
+        <h1>RAMABOT 3.0 — Panel Layanan Ruangan <span class="mode-tag" id="modeBadge">4D LiDAR</span></h1>
+        <small>Politeknik Negeri Semarang · Antarmuka operasional pengantaran</small>
+      </div>
     </div>
     <button class="btn-out" onclick="logout()">Keluar</button>
   </header>
@@ -1511,7 +1813,7 @@ CLIENT_HTML = """<!doctype html>
   </section>
 
   <section id="visionClientBox" style="display:none;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px">
-    <h2 style="margin-bottom:10px">Mode 3 — Pengikut Manusia (D435 Crowd Follow + 2D LiDAR)</h2>
+    <h2 style="margin-bottom:10px">Pengikut Manusia (D435 Human Following)</h2>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;align-items:start">
       <div style="background:#0f172a;border-radius:10px;overflow:hidden;text-align:center;min-height:180px;display:grid;place-items:center">
         <img id="visImgClient" alt="Menunggu stream kamera D435..." style="width:100%;max-width:460px;display:block;color:#94a3b8;font-size:.82rem">
@@ -1583,8 +1885,8 @@ async function refresh(){
       document.getElementById('visClientMeta').innerHTML=
         `Status Lock: <strong>${v.state||'-'}</strong> (ID #${v.target_id||0})<br>`+
         `Kerumunan: <strong>${v.crowd||0}</strong> orang · FPS: <strong>${v.fps||0}</strong><br>`+
-        `Jarak Target: <strong>${v.dist!==undefined?v.dist+' m':'-'}</strong><br>`+
-        `2D LiDAR [m]: L <strong>${v.lidar_l??'-'}</strong> · C <strong>${v.lidar_c??'-'}</strong> · R <strong>${v.lidar_r??'-'}</strong>`;
+        `Jarak Target: <strong>${v.dist!==undefined?v.dist+' m':'-'}</strong>`+
+        (v.lidar_c!==undefined?`<br>2D LiDAR [m]: L <strong>${v.lidar_l??'-'}</strong> · C <strong>${v.lidar_c}</strong> · R <strong>${v.lidar_r??'-'}</strong>`:'');
     }
 
     if(roomsEl.children.length===0){
@@ -1636,17 +1938,21 @@ ADMIN_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RAMABOT V3 — Admin & Telemetry Console</title>
+<link rel="icon" type="image/png" href="/assets/polines-logo.png">
+<title>RAMABOT 3.0 — Admin &amp; Telemetry Console</title>
 <style>
   :root{--bg:#090d16;--panel:#111827;--card:#161f33;--border:#243049;--sky:#38bdf8;--blue:#0284c7;--green:#10b981;--amber:#f59e0b;--red:#ef4444;--text:#f8fafc;--muted:#94a3b8}
   *{box-sizing:border-box}
-  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px}
-  main{max-width:980px;margin:auto}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px;overflow-x:hidden}
+  main{max-width:980px;width:100%;margin:auto;min-width:0}
   header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px}
-  header h1{font-size:1.18rem;margin:0;color:var(--sky)}
-  header small{color:var(--muted);font-size:.8rem}
-  .mode-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  select{padding:8px 12px;border-radius:8px;border:1px solid #38bdf8;background:#0f172a;color:#f8fafc;font-weight:700;font-size:.84rem;cursor:pointer}
+  .brand-wrap{display:flex;align-items:center;gap:12px;min-width:0;flex:1 1 260px}
+  .logo-img{width:46px;height:46px;object-fit:contain;flex-shrink:0;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35))}
+  .brand-text{min-width:0}
+  header h1{font-size:1.16rem;margin:0;color:var(--sky);line-height:1.25}
+  header small{color:var(--muted);font-size:.78rem;display:block;overflow-wrap:anywhere}
+  .mode-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;max-width:100%}
+  select{padding:8px 12px;border-radius:8px;border:1px solid #38bdf8;background:#0f172a;color:#f8fafc;font-weight:700;font-size:.84rem;cursor:pointer;max-width:100%;min-width:0}
   select:disabled{opacity:.5;cursor:not-allowed}
   .btn-out{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
   .hud{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}
@@ -1675,39 +1981,68 @@ ADMIN_HTML = """<!doctype html>
   .btn-go{background:var(--green);color:#052e16}
   .btn-go:disabled{background:#334155;color:#64748b;cursor:not-allowed}
   #notice{font-size:.85rem;color:var(--sky);min-height:1.3em;margin-top:12px;font-weight:600}
-  .scen-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:10px 0}
+  .scen-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:8px;margin:10px 0}
   .btn-scen{background:#1e3a8a;color:#e0e7ff;border:1px solid #3b82f6;text-align:left;line-height:1.3}
   .btn-scen b{display:block;font-size:1rem;color:#fff}
   .scen-opts{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:.8rem;color:#cbd5e1}
   .scen-opts select{padding:6px 10px;font-size:.8rem}
   .scen-opts input[type=checkbox]{width:auto;margin:0 4px 0 0}
   #scenStatus{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem;color:#fde68a;margin-top:10px;line-height:1.5}
-  .scen-table{width:100%;border-collapse:collapse;margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem}
-  .scen-table th,.scen-table td{border-bottom:1px solid var(--border);padding:4px 6px;text-align:right}
+  .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:10px;border:1px solid var(--border);border-radius:8px}
+  .scen-table{width:100%;min-width:640px;border-collapse:collapse;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem;white-space:nowrap}
+  .scen-table th,.scen-table td{border-bottom:1px solid var(--border);padding:6px 8px;text-align:right}
   .scen-table th:first-child,.scen-table td:first-child{text-align:left}
+  .scen-table thead th{background:#0f172a;position:sticky;top:0}
   .ok{color:#34d399}.bad{color:#f87171}
+  .ve-layout{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+  .ve-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:10px 0}
+  .ve-fields label,.ve-label{font-size:.78rem;color:#cbd5e1}
+  .ve-inline{display:flex;align-items:center;gap:8px;margin:8px 0;color:#cbd5e1;font-size:.82rem}
+  .ve-inline input[type=checkbox]{width:auto;margin:0}
+  .ve-status{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;font-size:.8rem;line-height:1.55;color:#cbd5e1;overflow-wrap:anywhere}
+  .ve-status strong{color:var(--sky)}
+  .ve-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .ve-event-btn{background:#172554;border:1px solid #2563eb;color:#dbeafe}
+  .ve-feedback{min-height:1.3em;margin-top:8px;color:var(--sky);font-size:.8rem}
+  @media(max-width:640px){
+    body{padding:10px}
+    header{padding:12px}
+    .mode-bar{width:100%}
+    .mode-bar label{width:100%}
+    .mode-bar select{flex:1 1 100%;width:100%}
+    .hud{grid-template-columns:1fr 1fr;gap:8px}
+    .metric{padding:10px}
+    .metric .v{font-size:.86rem}
+    .panel{padding:12px}
+    .scen-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .grid{grid-template-columns:1fr}
+    .ve-layout{grid-template-columns:1fr}
+  }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <div>
-      <h1>RAMABOT V3 — Admin &amp; Telemetry Console</h1>
-      <small id="netInfo">Memuat informasi jaringan Jetson Xavier NX...</small>
+    <div class="brand-wrap">
+      <img class="logo-img" src="/assets/polines-logo.png" alt="Politeknik Negeri Semarang">
+      <div class="brand-text">
+        <h1>RAMABOT 3.0 — Admin &amp; Telemetry Console</h1>
+        <small id="netInfo">Memuat informasi jaringan Jetson Xavier NX...</small>
+      </div>
     </div>
     <div class="mode-bar">
       <label for="modeSelect" style="font-size:.78rem;color:#94a3b8;font-weight:700">MODE SENSOR:</label>
       <select id="modeSelect">
         <option value="4d">4D LiDAR (Unitree L1 + 3D ICP)</option>
         <option value="2d">2D LiDAR (RPLidar A2M8 + AMCL)</option>
-        <option value="vision">Mode 3: Vision D435 (Crowd Follow + 2D LiDAR)</option>
+        <option value="vision">Vision D435 (Human Following)</option>
       </select>
       <button class="btn-out" onclick="logout()">Keluar</button>
     </div>
   </header>
 
   <section class="hud">
-    <div class="metric"><div class="k">Status Nav2</div><div class="v" id="hudState">IDLE</div></div>
+    <div class="metric"><div class="k" id="hudStateLabel">Status Nav2</div><div class="v" id="hudState">IDLE</div></div>
     <div class="metric"><div class="k" id="hudLocLabel">Lokalisasi</div><div class="v" id="hudCov">-</div></div>
     <div class="metric"><div class="k">Memori Jetson</div><div class="v" id="hudRam">-</div></div>
     <div class="metric"><div class="k">Suhu Board</div><div class="v" id="hudTemp">-</div></div>
@@ -1741,16 +2076,18 @@ ADMIN_HTML = """<!doctype html>
       <button class="btn-red" id="scenStopBtn" onclick="stopScenario()">Hentikan Skenario</button>
     </div>
     <div id="scenStatus">Siap.</div>
+    <div class="table-wrap">
     <table class="scen-table">
       <thead><tr><th>Segmen</th><th>Trial</th><th>Status</th><th>Waktu (s)</th><th>Jarak (m)</th><th>v (m/s)</th><th>Jerk</th><th>e_pos (cm)</th><th>e_yaw (&deg;)</th></tr></thead>
       <tbody id="scenRows"><tr><td colspan="9" style="text-align:center;color:#64748b">Belum ada hasil pada sesi ini.</td></tr></tbody>
     </table>
+    </div>
   </section>
 
   <section class="panel" id="visionAdminPanel" style="display:none">
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start">
       <div>
-        <div class="status-line" style="color:var(--sky);margin-bottom:8px">Live HUD — D435 Crowd Tracking &amp; 2D LiDAR Shield</div>
+        <div class="status-line" style="color:var(--sky);margin-bottom:8px">Live HUD — D435 Crowd Tracking</div>
         <div style="background:#050811;border:1px solid var(--border);border-radius:10px;overflow:hidden;min-height:210px;display:grid;place-items:center">
           <img id="visImgAdmin" alt="Menunggu stream /human_detection/debug_image/compressed..." style="width:100%;max-width:480px;display:block;color:var(--muted);font-size:.8rem">
         </div>
@@ -1763,18 +2100,102 @@ ADMIN_HTML = """<!doctype html>
         </div>
       </div>
       <div>
-        <div class="status-line" style="color:var(--green);margin-bottom:8px">Kalibrasi Jarak Aman Kamera &amp; 2D LiDAR (Real-Time)</div>
+        <div class="status-line" style="color:var(--green);margin-bottom:8px">Kalibrasi Jarak Aman (Real-Time)</div>
         <div style="font-size:.78rem;color:var(--muted);margin-bottom:10px">Diukur dari pusat <code>base_footprint</code> (bumper depan fisik berada di <code>+0.285 m</code>).</div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           <label style="font-size:.76rem;color:#cbd5e1">Jarak Aman Kamera (m)<input id="vpStandoff" type="number" step="0.05" min="0.80" max="2.50"></label>
           <label style="font-size:.76rem;color:#cbd5e1">Rem Darurat Manusia (m)<input id="vpEstop" type="number" step="0.05" min="0.55" max="1.80"></label>
-          <label style="font-size:.76rem;color:#cbd5e1">Stop Rintangan LiDAR (m)<input id="vpObsStop" type="number" step="0.05" min="0.45" max="1.50"></label>
-          <label style="font-size:.76rem;color:#cbd5e1">Mulai Hindar LiDAR (m)<input id="vpObsSlow" type="number" step="0.05" min="0.70" max="2.40"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Stop Rintangan (m)<input id="vpObsStop" type="number" step="0.05" min="0.45" max="1.50"></label>
+          <label style="font-size:.76rem;color:#cbd5e1">Mulai Hindar (m)<input id="vpObsSlow" type="number" step="0.05" min="0.70" max="2.40"></label>
           <label style="font-size:.76rem;color:#cbd5e1">Kecepatan Maks (m/s)<input id="vpVmax" type="number" step="0.02" min="0.15" max="0.65"></label>
           <label style="font-size:.76rem;color:#cbd5e1">Auto-Lepas Diam (dtk)<input id="vpIdle" type="number" step="0.5" min="0" max="60"></label>
         </div>
         <button class="btn-go" style="width:100%;margin-top:6px;padding:10px" onclick="saveVisionParams()">Terapkan &amp; Simpan Jarak Aman</button>
         <div id="visAdminMeta" style="font-family:ui-monospace,monospace;font-size:.78rem;color:#cbd5e1;margin-top:10px;line-height:1.55"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" id="visionEvalPanel">
+    <div class="status-line" style="color:var(--sky)">Evaluasi Vision (Uji 1–4)</div>
+    <div id="visionEvalModeHint" style="font-size:.82rem;color:var(--muted);margin:8px 0">
+      Beralih ke Mode Vision untuk mengaktifkan logger evaluasi.
+    </div>
+    <div id="visionEvalControls" class="ve-layout" style="display:none">
+      <div class="card">
+        <label class="ve-label" for="visionEvalTest">Skenario uji
+          <select id="visionEvalTest">
+            <option value="uji1">Uji 1 — Deteksi &amp; Jarak</option>
+            <option value="uji2">Uji 2 — Penguncian Target</option>
+            <option value="uji3">Uji 3 — Penalaan Kendali</option>
+            <option value="uji4">Uji 4 — Respons Motor/Odom</option>
+          </select>
+        </label>
+        <div class="ve-fields">
+          <label for="visionEvalTrial">ID trial
+            <input id="visionEvalTrial" type="text" maxlength="64" value="uji1-01" autocomplete="off">
+          </label>
+        </div>
+        <label class="ve-inline"><input id="visionEvalResources" type="checkbox">Catat CPU/RAM/suhu (1 Hz)</label>
+        <div id="visionEvalTestFields">
+          <div class="ve-fields" data-test="uji1">
+            <label for="visionEvalDistance">Jarak ground truth (m)
+              <input id="visionEvalDistance" type="number" min="0.01" step="0.01" value="1">
+            </label>
+            <label for="visionEvalPeople">Jumlah orang
+              <input id="visionEvalPeople" type="number" min="1" step="1" value="1">
+            </label>
+            <label for="visionEvalFrames">Inferensi YOLO
+              <input id="visionEvalFrames" type="number" min="1" step="1" value="100">
+            </label>
+          </div>
+          <div class="ve-fields" data-test="uji2" hidden>
+            <label for="visionEvalClothing">Kondisi pakaian
+              <select id="visionEvalClothing">
+                <option value="similar">Warna mirip</option>
+                <option value="different">Warna berbeda</option>
+              </select>
+            </label>
+          </div>
+          <div class="ve-fields" data-test="uji3" hidden>
+            <label for="visionEvalParameterSet">Set parameter
+              <select id="visionEvalParameterSet">
+                <option value="optimal">Optimal</option>
+                <option value="conservative">Konservatif</option>
+                <option value="aggressive">Agresif</option>
+              </select>
+            </label>
+            <label for="visionEvalDref">d_ref (m), opsional
+              <input id="visionEvalDref" type="number" min="0.01" step="0.01" placeholder="Gunakan parameter aktual">
+            </label>
+          </div>
+          <div class="ve-fields" data-test="uji4" hidden>
+            <label class="ve-inline"><input id="visionEvalBag" type="checkbox">Rekam rosbag2</label>
+          </div>
+        </div>
+        <div class="ve-actions">
+          <button class="btn-blue" id="visionEvalStart" onclick="startVisionEval()">Mulai Rekam</button>
+          <button class="btn-red" id="visionEvalStop" onclick="stopVisionEval()" disabled>Hentikan &amp; Simpan</button>
+        </div>
+        <div id="visionEvalEventActions" class="ve-actions" style="display:none">
+          <button class="ve-event-btn" data-event-key="o" onclick="sendVisionEvalEvent('o')">Oklusi Mulai (O)</button>
+          <button class="ve-event-btn" data-event-key="e" onclick="sendVisionEvalEvent('e')">Oklusi Selesai (E)</button>
+          <button class="ve-event-btn" data-event-key="s" onclick="sendVisionEvalEvent('s')">ID Switch (S)</button>
+          <button class="ve-event-btn" data-event-key="r" onclick="sendVisionEvalEvent('r')">Lock Pulih (R)</button>
+        </div>
+        <div id="visionEvalFeedback" class="ve-feedback" role="status"></div>
+      </div>
+      <div class="card">
+        <h3>Status Logger</h3>
+        <div class="ve-status">
+          Status: <strong id="visionEvalState">SIAGA</strong><br>
+          Uji / Trial: <span id="visionEvalRun">- / -</span><br>
+          PID: <span id="visionEvalPid">-</span> · Durasi: <span id="visionEvalElapsed">00:00</span><br>
+          Folder output: <span id="visionEvalOutDir">-</span><br>
+          Exit code: <span id="visionEvalExitCode">-</span>
+        </div>
+        <div id="visionEvalLastLine" class="ve-status" style="margin-top:8px"></div>
+        <div id="visionEvalLastError" class="ve-status" style="margin-top:4px;color:#fca5a5"></div>
       </div>
     </div>
   </section>
@@ -1831,10 +2252,12 @@ async function refresh(){
     const amclBtn=document.getElementById('amclBtn');
     const homeBtn=document.getElementById('homePoseBtn');
     const isVis=currentMode==='vision';
+    document.getElementById('hudStateLabel').textContent=isVis?'Status / Jarak Target':'Status Nav2';
     document.getElementById('visionAdminPanel').style.display=isVis?'block':'none';
     roomsEl.style.display=isVis?'none':'grid';
     setVisionStream('visImgAdmin',isVis);
     renderScenario(d,isVis);
+    renderVisionEval(d);
     homeBtn.disabled=isVis||Boolean(d.switching_mode);
     if(isVis){
       const v=d.vision||{};
@@ -1843,7 +2266,7 @@ async function refresh(){
       amclBtn.disabled=true;
       document.getElementById('visAdminMeta').textContent=
         `Event: ${v.event||'-'} | Idle: ${v.idle_s||0}s | Crowd: ${v.crowd||0} | `+
-        `LiDAR L:${v.lidar_l??'-'} C:${v.lidar_c??'-'} R:${v.lidar_r??'-'} m | D435 C:${v.clr_c??'-'} m`;
+        (v.lidar_c!==undefined?`LiDAR L:${v.lidar_l??'-'} C:${v.lidar_c} R:${v.lidar_r??'-'} m | `:'')+`D435 C:${v.clr_c??'-'} m`;
       const vt=d.vision_tuning||{};
       const mapInputs=[['vpStandoff','standoff_distance'],['vpEstop','emergency_stop_dist'],['vpObsStop','obs_stop_dist'],['vpObsSlow','obs_slow_dist'],['vpVmax','max_linear_vel'],['vpIdle','idle_release_timeout']];
       for(const [elId,key] of mapInputs){
@@ -1946,7 +2369,7 @@ function renderScenario(d,isVis){
   for(const b of grid.children){b.disabled=busy;}
   document.getElementById('scenStopBtn').disabled=!s.active;
   document.getElementById('scenStatus').textContent=s.active
-    ?`[${s.code}] Replikasi ${s.rep}/${s.reps} \u2014 ${s.phase}`
+    ?`[${s.code}] ${s.phase||(`Replikasi ${s.rep}/${s.reps}`)}`
     :`${s.phase||'Siap.'}  |  Folder sesi: ${s.session_dir||'-'}`;
   const rows=document.getElementById('scenRows');
   const res=(s.results||[]).slice().reverse();
@@ -1962,6 +2385,79 @@ function renderScenario(d,isVis){
     }
   }
 }
+const visionEvalTest=document.getElementById('visionEvalTest');
+visionEvalTest.addEventListener('change',renderVisionEvalFields);
+function renderVisionEvalFields(){
+  const selected=visionEvalTest.value;
+  for(const field of document.querySelectorAll('#visionEvalTestFields [data-test]')){
+    field.hidden=field.dataset.test!==selected;
+  }
+}
+function renderVisionEval(d){
+  const state=d.vision_eval||{};
+  const isVis=d.mode==='vision';
+  const active=Boolean(state.active);
+  const canEdit=isVis&&!active&&!Boolean(d.switching_mode)&&!Boolean((d.scenario||{}).active);
+  document.getElementById('visionEvalModeHint').style.display=isVis?'none':'block';
+  document.getElementById('visionEvalControls').style.display=isVis?'grid':'none';
+  if(active&&state.test&&document.activeElement!==visionEvalTest)visionEvalTest.value=state.test;
+  renderVisionEvalFields();
+  for(const input of document.querySelectorAll('#visionEvalControls input,#visionEvalControls select')){
+    if(input!==visionEvalTest)input.disabled=!canEdit;
+  }
+  visionEvalTest.disabled=!canEdit;
+  document.getElementById('visionEvalStart').disabled=!canEdit;
+  document.getElementById('visionEvalStop').disabled=!active;
+  const eventActive=isVis&&active&&state.test==='uji2';
+  document.getElementById('visionEvalEventActions').style.display=eventActive?'flex':'none';
+  for(const button of document.querySelectorAll('[data-event-key]'))button.disabled=!eventActive;
+  document.getElementById('visionEvalState').textContent=active?'MEREKAM':(
+    state.last_exit_code===0?'SELESAI':state.last_exit_code!==null&&state.last_exit_code!==undefined?'GAGAL':'SIAGA'
+  );
+  document.getElementById('visionEvalRun').textContent=`${state.test||'-'} / ${state.trial||'-'}`;
+  document.getElementById('visionEvalPid').textContent=state.pid??'-';
+  const elapsed=Math.max(0,Number(state.elapsed_s)||0);
+  document.getElementById('visionEvalElapsed').textContent=
+    `${String(Math.floor(elapsed/60)).padStart(2,'0')}:${String(Math.floor(elapsed%60)).padStart(2,'0')}`;
+  document.getElementById('visionEvalOutDir').textContent=state.out_dir||'-';
+  document.getElementById('visionEvalExitCode').textContent=state.last_exit_code??'-';
+  document.getElementById('visionEvalLastLine').textContent=state.last_line?`Log: ${state.last_line}`:'';
+  document.getElementById('visionEvalLastError').textContent=state.last_error?`Error: ${state.last_error}`:'';
+}
+function visionEvalPayload(){
+  const test=visionEvalTest.value;
+  const payload={
+    test,
+    trial:document.getElementById('visionEvalTrial').value.trim(),
+    resources:document.getElementById('visionEvalResources').checked
+  };
+  if(test==='uji1'){
+    payload.distance=Number(document.getElementById('visionEvalDistance').value);
+    payload.people=Number(document.getElementById('visionEvalPeople').value);
+    payload.frames=Number(document.getElementById('visionEvalFrames').value);
+  }else if(test==='uji2'){
+    payload.clothing=document.getElementById('visionEvalClothing').value;
+  }else if(test==='uji3'){
+    payload.parameter_set=document.getElementById('visionEvalParameterSet').value;
+    const dRef=document.getElementById('visionEvalDref').value.trim();
+    if(dRef)payload.d_ref=Number(dRef);
+  }else if(test==='uji4'){
+    payload.bag=document.getElementById('visionEvalBag').checked;
+  }
+  return payload;
+}
+async function visionEvalPost(path,body){
+  try{
+    const d=await request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    document.getElementById('visionEvalFeedback').textContent=d.message||'';
+    await refresh();
+  }catch(e){
+    document.getElementById('visionEvalFeedback').textContent=e.message;
+  }
+}
+function startVisionEval(){visionEvalPost('/api/admin/vision_eval/start',visionEvalPayload());}
+function stopVisionEval(){visionEvalPost('/api/admin/vision_eval/stop',{});}
+function sendVisionEvalEvent(key){visionEvalPost('/api/admin/vision_eval/event',{key});}
 function runScenario(code,label){
   const reps=parseInt(document.getElementById('scenReps').value,10);
   const bag=document.getElementById('scenBag').checked;
@@ -2076,7 +2572,10 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
         def do_GET(self):
             path = urlsplit(self.path).path
             session = self._session()
-            if path == "/login":
+            if path == "/assets/polines-logo.png":
+                self._send(POLINES_LOGO_PNG, "image/png", status=200,
+                           headers={"Cache-Control": "public, max-age=86400"})
+            elif path == "/login":
                 self._send(LOGIN_HTML, "text/html; charset=utf-8")
             elif path == "/":
                 if not session:
@@ -2186,6 +2685,12 @@ def make_handler(ros_node, auth_mgr, secure_cookie):
                     ok, message = ros_node.execute_vision_action(str(body.get("action", "")), source="ADMIN")
                 elif path == "/api/admin/vision_params":
                     ok, message = ros_node.update_vision_safety_params(body)
+                elif path == "/api/admin/vision_eval/start":
+                    ok, message = ros_node.start_vision_eval_logger(body)
+                elif path == "/api/admin/vision_eval/stop":
+                    ok, message = ros_node.stop_vision_eval_logger()
+                elif path == "/api/admin/vision_eval/event":
+                    ok, message = ros_node.send_vision_eval_event(body.get("key"))
                 elif path == "/api/admin/switch_mode":
                     ok, message = ros_node.switch_navigation_mode(str(body.get("mode", "")).strip().lower())
                 elif path == "/api/admin/set_home_pose":
